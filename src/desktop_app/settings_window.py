@@ -692,6 +692,11 @@ class SettingsWindow(QDialog):
             label.setToolTip(fm.description)
             label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
 
+            if fm.field_type == "bool" and hasattr(widget, "setText"):
+                widget.setText(fm.label)
+                widget.setAccessibleName(fm.label)
+                label.setText("")
+
             form.addRow(label, widget)
 
         # Spacer at bottom
@@ -708,6 +713,11 @@ class SettingsWindow(QDialog):
             w = QCheckBox()
             w.setChecked(bool(current))
             w.setToolTip(fm.description)
+            w.setEnabled(True)
+            w.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, False)
+            w.setMinimumSize(24, 24)
+            w.setCursor(Qt.CursorShape.PointingHandCursor)
+            w._field_label = fm.label
             return w
 
         if fm.field_type == "int":
