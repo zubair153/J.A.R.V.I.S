@@ -1,29 +1,34 @@
-# J.A.R.V.I.S. – Personal AI Assistant
+ <div align="center">
 
-<div align="center">
+<h1>J.A.R.V.I.S. – Personal AI Assistant</h1>
 
 ### Your intelligence. Your hardware.
 
-A personal, voice-controlled AI assistant inspired by Iron Man's J.A.R.V.I.S.
+A personal AI assistant inspired by Iron Man's J.A.R.V.I.S.,  
+built to run on your own hardware.
 
-Local AI · Voice interaction · Smart home · System automation · Python
+**Local AI · Voice Interaction · Smart Home · System Automation · Python**
 
-[Features](#features) · [Installation](#installation) · [LM Studio](#1-lm-studio-recommended) · [Ollama](#2-ollama-alternative) · [Voice Setup](#speech-recognition-stt) · [TTS Setup](#text-to-speech-tts) · [Hardware](#hardware)
+<br>
+
+<img src="Red.png" alt="J.A.R.V.I.S. Crimson Energy Core" width="48%">
+<img src="Blue.png" alt="J.A.R.V.I.S. Blue Arc Reactor" width="48%">
+
+<br>
+
+**CRIMSON ENERGY CORE**　　　　 **BLUE ARC REACTOR**
+
+<br>
+
+[Features](#features) · [Installation](#installation) · [LM Studio](#1-lm-studio-recommended) · [Ollama](#2-ollama-alternative)
+
+[Voice Setup](#speech-recognition-stt) · [TTS Setup](#text-to-speech-tts) · [Hardware](#hardware)
 
 </div>
 
-<p align="center">
-  <img src="Red.png"
-       alt="J.A.R.V.I.S. AI Energy Core"
-       width="750">
-</p>
-
-<p align="center">
-  <img src="Blue.png"
-       alt="J.A.R.V.I.S. Arc Reactor"
-       width="450">
-</p>
 ---
+
+
 
 ## Overview
 
