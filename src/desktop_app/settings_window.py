@@ -66,6 +66,7 @@ class FieldMeta:
 CATEGORIES = [
     ("llm", "🤖 LLM & AI Models"),
     ("llm_provider", "🔌 LLM Provider"),
+    ("lm_studio", "🧠 LM Studio Server"),
     ("tts", "🔊 Text-to-Speech"),
     ("piper", "🎵 Piper TTS"),
     ("chatterbox", "🎭 Chatterbox TTS"),
@@ -330,7 +331,7 @@ def _build_field_metadata() -> List[FieldMeta]:
       "startup", "bool")
     f("lm_studio_auto_start_server", "Automatically start LM Studio server",
       "Start the LM Studio background server when Jarvis needs it. The LM Studio GUI is not opened.",
-      "llm", "bool")
+      "lm_studio", "bool")
 
     # --- Appearance / Theme ---
     f("ui_theme", "Theme", "Application color theme",
@@ -633,6 +634,8 @@ class SettingsWindow(QDialog):
                 page = self._build_mcp_page()
             elif cat_key == "voice_control":
                 page = self._build_voice_control_page()
+            elif cat_key == "lm_studio":
+                page = self._build_lm_studio_page()
             else:
                 cat_fields = fields_by_cat.get(cat_key, [])
                 if not cat_fields:
@@ -1057,6 +1060,121 @@ class SettingsWindow(QDialog):
         self._ptt_group.setVisible(ptt_mode)
         self._voice_widgets["key_button"].setVisible(ptt_mode)
         self._voice_widgets["reset_key_button"].setVisible(ptt_mode)
+
+    # -- LM Studio server page -----------------------------------------------
+
+    def _build_lm_studio_page(self) -> QWidget:
+        """LM Studio server status, auto-start toggle and test/start buttons."""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        # --- Auto-start checkbox -------------------------------------------
+        auto_cb = QCheckBox("Automatically start LM Studio server")
+        auto_cb.setChecked(bool(self._merged.get("lm_studio_auto_start_server", False)))
+        auto_cb.setToolTip(
+            "Start the LM Studio background server when Jarvis needs it. "
+            "The LM Studio GUI is not opened."
+        )
+        auto_cb.toggled.connect(
+            lambda checked: self._merged.__setitem__("lm_studio_auto_start_server", checked)
+        )
+        self._widgets["lm_studio_auto_start_server"] = auto_cb
+        layout.addWidget(auto_cb)
+
+        # --- URL display ----------------------------------------------------
+        from jarvis.lm_studio import _base_url, DEFAULT_BASE_URL
+        base_url = _base_url(self._merged)
+        url_label = QLabel(f"Server URL: {base_url}")
+        url_label.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        url_label.setWordWrap(True)
+        layout.addWidget(url_label)
+
+        # --- CLI availability hint ------------------------------------------
+        from jarvis.lm_studio import cli_available
+        if not cli_available():
+            hint = QLabel(
+                "⚠️ The 'lms' CLI was not found on PATH. Install LM Studio "
+                "(https://lmstudio.ai) or start the server manually."
+            )
+            hint.setStyleSheet("color: #f59e0b; font-size: 11px;")
+            hint.setWordWrap(True)
+            layout.addWidget(hint)
+
+        # --- Status label ---------------------------------------------------
+        self._lm_status = QLabel("Server status: unknown")
+        self._lm_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        self._lm_status.setWordWrap(True)
+        layout.addWidget(self._lm_status)
+
+        # --- Buttons --------------------------------------------------------
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+
+        test_btn = QPushButton("Test LM Studio Connection")
+        test_btn.clicked.connect(self._test_lm_studio_connection)
+        btn_row.addWidget(test_btn)
+
+        start_btn = QPushButton("Start LM Studio Server")
+        start_btn.clicked.connect(self._start_lm_studio_server)
+        btn_row.addWidget(start_btn)
+
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        # --- Note -----------------------------------------------------------
+        note = QLabel(
+            "Only the headless LM Studio service is started. The LM Studio GUI "
+            "window is never opened. An already running server is never stopped."
+        )
+        note.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        note.setWordWrap(True)
+        layout.addWidget(note)
+
+        layout.addStretch()
+        scroll.setWidget(container)
+        return scroll
+
+    def _test_lm_studio_connection(self) -> None:
+        """Test whether the LM Studio server is reachable."""
+        from jarvis.lm_studio import server_reachable, _base_url
+        base_url = _base_url(self._merged)
+        try:
+            reachable = server_reachable(base_url, timeout=3.0)
+        except Exception as exc:  # pragma: no cover - defensive
+            reachable = False
+            self._lm_status.setText(f"Server status: check failed ({exc})")
+            self._lm_status.setStyleSheet("color: #f59e0b; font-size: 11px;")
+            return
+
+        if reachable:
+            self._lm_status.setText(f"Server status: online ({base_url})")
+            self._lm_status.setStyleSheet("color: #22c55e; font-size: 11px;")
+        else:
+            self._lm_status.setText(f"Server status: offline ({base_url})")
+            self._lm_status.setStyleSheet("color: #f59e0b; font-size: 11px;")
+
+    def _start_lm_studio_server(self) -> None:
+        """Start the LM Studio headless server and wait for readiness."""
+        from jarvis.lm_studio import ensure_lm_studio_server
+        from jarvis.config import Settings
+
+        ok, message = ensure_lm_studio_server(self._merged, timeout_sec=15.0)
+        if ok:
+            self._lm_status.setText(f"Server status: online — {message}")
+            self._lm_status.setStyleSheet("color: #22c55e; font-size: 11px;")
+        else:
+            self._lm_status.setText(f"Server status: start failed — {message}")
+            self._lm_status.setStyleSheet("color: #f59e0b; font-size: 11px;")
+            QMessageBox.warning(
+                self, "LM Studio Server",
+                f"Could not start the LM Studio server:\n\n{message}",
+            )
 
     def _refresh_voice_key(self) -> None:
         key = str(self._merged.get("push_to_talk_key", "Key.ctrl"))
