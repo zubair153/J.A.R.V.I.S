@@ -334,6 +334,8 @@ class Settings:
     # Phase 69: system-wide voice HUD shown during push-to-talk turns.
     # Defaults to on; can be disabled from the tray menu or config.
     voice_hud_enabled: bool = True
+    autostart_on_login: bool = False
+    lm_studio_auto_start_server: bool = False
     jarvis_display_mode: str = "always_large"
     display_mode: str = "always_large"
     hud_display_mode: str = "always_large"
@@ -605,6 +607,8 @@ def get_default_config() -> Dict[str, Any]:
         # Runtime flags
         "use_stdin": False,
         "voice_hud_enabled": True,
+        "autostart_on_login": False,
+        "lm_studio_auto_start_server": False,
         "jarvis_display_mode": "always_large",
         "display_mode": "always_large",
         "hud_display_mode": "always_large",
@@ -1035,6 +1039,9 @@ def load_settings() -> Settings:
     small_position = small_jarvis_position
     small_jarvis_corner = small_jarvis_position
 
+    autostart_on_login = bool(merged.get("autostart_on_login", False))
+    lm_studio_auto_start_server = bool(merged.get("lm_studio_auto_start_server", False))
+
     low_power_mode = bool(merged.get("low_power_mode", False))
     echo_energy_threshold = float(merged.get("echo_energy_threshold", 2.0))
     echo_tolerance = float(merged.get("echo_tolerance", 0.3))
@@ -1167,6 +1174,8 @@ def load_settings() -> Settings:
         # Runtime flags
         use_stdin=use_stdin,
         voice_hud_enabled=bool(merged.get("voice_hud_enabled", True)),
+        autostart_on_login=autostart_on_login,
+        lm_studio_auto_start_server=lm_studio_auto_start_server,
         voice_debug=voice_debug,
 
         # Text-to-Speech

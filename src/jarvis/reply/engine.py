@@ -155,6 +155,21 @@ def chat_with_messages(cfg, messages, *, timeout_sec=30.0, extra_options=None,
     Kept as a module-level function so tests can patch this single symbol
     to capture every chat call rather than reaching into the backend ABC.
     """
+    try:
+        from jarvis.lm_studio import ensure_lm_studio_server
+        ok, message = ensure_lm_studio_server(cfg)
+        if not ok:
+            raise LLMServerError(
+                "LM Studio server is not available",
+                endpoint=getattr(cfg, "llm_base_url", ""),
+                model=getattr(cfg, "llm_chat_model", ""),
+                error_type="LMStudioUnavailable",
+                detail=message,
+            )
+    except LLMServerError:
+        raise
+    except Exception as exc:
+        debug_log(f"LM Studio auto-start check failed: {exc}", "llm")
     backend = get_llm_backend(cfg)
     try:
         response = backend.chat(

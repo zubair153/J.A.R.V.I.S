@@ -79,6 +79,7 @@ CATEGORIES = [
     ("memory", "🧠 Memory & Dialogue"),
     ("location", "📍 Location"),
     ("features", "✨ Features"),
+    ("startup", "🚀 Startup"),
     ("ui", "🎨 Appearance"),
     ("mcps", "🔌 MCP Servers"),
     ("advanced", "🔧 Advanced"),
@@ -322,6 +323,14 @@ def _build_field_metadata() -> List[FieldMeta]:
       choices=[("auto", "Auto (Hold where supported, else Toggle)"),
                ("hold", "Hold-to-Talk"),
                ("toggle", "Single-Key Toggle")])
+
+    # --- Startup ---
+    f("autostart_on_login", "Start Jarvis on login",
+      "Start Jarvis automatically when you log in to Linux",
+      "startup", "bool")
+    f("lm_studio_auto_start_server", "Automatically start LM Studio server",
+      "Start the LM Studio background server when Jarvis needs it. The LM Studio GUI is not opened.",
+      "llm", "bool")
 
     # --- Appearance / Theme ---
     f("ui_theme", "Theme", "Application color theme",

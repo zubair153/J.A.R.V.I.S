@@ -2424,6 +2424,11 @@ class JarvisSystemTray:
                         )
                     except Exception as exc:
                         debug_log(f"could not apply display mode: {exc}", "voice_hud")
+                try:
+                    from jarvis.autostart import apply_autostart_setting
+                    apply_autostart_setting(bool(getattr(cfg, "autostart_on_login", False)))
+                except Exception as exc:
+                    debug_log(f"could not apply autostart: {exc}", "desktop")
             except Exception as exc:
                 debug_log(f"could not apply voice mode: {exc}", "voice")
 
