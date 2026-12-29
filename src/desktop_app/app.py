@@ -1939,22 +1939,11 @@ class JarvisSystemTray:
                     # Custom/test controllers may predate output metadata.
                     _configure_ok = self._voice_hud.configure(_screen_name, _theme, 65)
                 if not _configure_ok:
-                    # Always warn the user (not only in voice-debug mode) so a
-                    # missing helper library is not silent.
-                    import sys as _sys
-
-                    _sys.stderr.write(
-                        "⚠️  Voice HUD overlay did not become ready; the Energy "
-                        "Core will not appear on F9. For the native KWin effect, "
-                        "install it with bash kwin/jarvis_reactor/install.sh and "
-                        "enable the jarvis-reactor plugin in KWin; or set "
-                        "JARVIS_VOICE_HUD_BACKEND=layershell and build the "
-                        "layer-shell helper. "
-                        f"Reason: {getattr(self._voice_hud, 'last_error', '')}\n"
-                    )
-                    _sys.stderr.flush()
+                    # The HUD is additive: keep the failure in the debug log but
+                    # do not print startup warnings that interrupt a direct launch.
                     debug_log(
-                        "Voice HUD overlay did not become ready; will retry on next F9",
+                        "Voice HUD overlay did not become ready; will retry on next F9: "
+                        + str(getattr(self._voice_hud, "last_error", "")),
                         "voice_hud",
                     )
             # Update the target screen/theme on each new press before the
