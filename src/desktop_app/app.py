@@ -2415,6 +2415,15 @@ class JarvisSystemTray:
                 self._apply_speech_mode(
                     str(getattr(load_settings(), "voice_control_mode", "wake_word"))
                 )
+                cfg = load_settings()
+                if getattr(self, "_voice_hud", None) is not None:
+                    try:
+                        self._voice_hud.set_display_mode(
+                            getattr(cfg, "hud_display_mode", "always_large"),
+                            getattr(cfg, "small_jarvis_position", "bottom_right"),
+                        )
+                    except Exception as exc:
+                        debug_log(f"could not apply display mode: {exc}", "voice_hud")
             except Exception as exc:
                 debug_log(f"could not apply voice mode: {exc}", "voice")
 

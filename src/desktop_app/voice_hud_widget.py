@@ -39,12 +39,26 @@ def _screen_by_name(name: Optional[str]) -> Optional[object]:
 class VoiceHUD(QWidget):
     """Transparent full-screen overlay hosting the original AICoreWidget."""
 
-    def __init__(self, parent: Optional[QWidget] = None, size_percent: int = CORE_SIZE_PERCENT):
+    def __init__(self, parent: Optional[QWidget] = None, size_percent: int = CORE_SIZE_PERCENT,
+                 display_mode: str = "always_large", small_position: str = "bottom_right"):
         super().__init__(parent)
         self._size_percent = max(1, min(100, int(size_percent)))
+        self._display_mode = str(display_mode or "always_large")
+        self._small_position = str(small_position or "bottom_right")
         self._theme: Optional[str] = None
         self._screen = None
         self._state = "HIDDEN"
+        self._base_side = 0
+        self._target_x = self._target_y = self._target_side = 0
+        self._current_x = self._current_y = self._current_side = 0
+        self._anim_from = (0, 0, 0)
+        self._anim_to = (0, 0, 0)
+        self._anim_start = 0.0
+        self._anim_duration = 0.5
+        self._animating = False
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._tick_animation)
         # On Wayland the overlay shows the transparent surface first and sets
         # this False until the native layer-shell helper has attached. The
         # core stays hidden so no ordinary-window frame with the core is shown.
@@ -109,10 +123,97 @@ class VoiceHUD(QWidget):
         if self.isVisible():
             self._layout_core()
 
+    def set_display_mode(self, mode: str, position: Optional[str] = None) -> None:
+        self._display_mode = str(mode or "always_large")
+        if position is not None:
+            self._small_position = str(position)
+        if self.isVisible():
+            self._update_target_geometry(animate=True)
+
+    def set_small_position(self, position: str) -> None:
+        self._small_position = str(position or "bottom_right")
+        if self.isVisible():
+            self._update_target_geometry(animate=True)
+
     def _apply_geometry(self, screen) -> None:
         self._screen = screen
         self.setGeometry(screen.availableGeometry())
         self._layout_core()
+        self._update_target_geometry(animate=False)
+
+    def _target_core_geometry(self) -> tuple[int, int, int]:
+        lr = self.rect()
+        if lr.width() <= 0 or lr.height() <= 0:
+            return 0, 0, 1
+        side = int(lr.height() * self._size_percent / 100.0)
+        side = max(1, min(side, lr.width()))
+        self._base_side = side
+        small = max(64, int(round(side * 0.35)))
+        mode = self._display_mode
+        if mode == "always_small":
+            use_small = True
+        elif mode == "small_while_thinking" and self._state in ("PROCESSING", "THINKING"):
+            use_small = True
+        else:
+            use_small = False
+        target_side = small if use_small else side
+        margin = max(40, 96)
+        if use_small and self._small_position == "bottom_left":
+            x = margin
+        elif use_small:
+            x = max(0, lr.width() - margin - target_side)
+        else:
+            x = max(0, (lr.width() - target_side) // 2)
+        y = (max(0, (lr.height() - target_side) // 2) if not use_small
+             else max(0, lr.height() - margin - target_side))
+        return int(x), int(y), int(target_side)
+
+    def _update_target_geometry(self, animate: bool = True) -> None:
+        tx, ty, ts = self._target_core_geometry()
+        if (tx, ty, ts) == (self._target_x, self._target_y, self._target_side):
+            if not animate:
+                self._apply_core_geometry()
+            return
+        if animate and self._current_side > 0:
+            self._anim_from = (self._current_x, self._current_y, self._current_side)
+            self._anim_to = (tx, ty, ts)
+            import time
+            self._anim_start = time.monotonic()
+            self._animating = True
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        else:
+            self._current_x, self._current_y, self._current_side = tx, ty, ts
+            self._animating = False
+        self._target_x, self._target_y, self._target_side = tx, ty, ts
+        if not animate:
+            self._apply_core_geometry()
+
+    def _tick_animation(self) -> None:
+        if not self._animating:
+            self._anim_timer.stop()
+            return
+        import time
+        t = min(1.0, (time.monotonic() - self._anim_start) / self._anim_duration)
+        eased = t * t * (3.0 - 2.0 * t)
+        fx, fy, fs = self._anim_from
+        tx, ty, ts = self._anim_to
+        self._current_x = int(round(fx + (tx - fx) * eased))
+        self._current_y = int(round(fy + (ty - fy) * eased))
+        self._current_side = max(1, int(round(fs + (ts - fs) * eased)))
+        self._apply_core_geometry()
+        if t >= 1.0:
+            self._animating = False
+            self._current_x, self._current_y, self._current_side = tx, ty, ts
+            self._apply_core_geometry()
+            self._anim_timer.stop()
+
+    def _apply_core_geometry(self) -> None:
+        if self._current_side <= 0:
+            tx, ty, ts = self._target_core_geometry()
+            self._current_x, self._current_y, self._current_side = tx, ty, ts
+        self.core.setFixedSize(self._current_side, self._current_side)
+        self.core.move(self._current_x, self._current_y)
 
     def prepare_screen(self, screen=None) -> None:
         """Apply the target screen/geometry without showing the overlay."""
@@ -132,6 +233,10 @@ class VoiceHUD(QWidget):
         if screen is None:
             screen = QGuiApplication.primaryScreen()
         self._apply_geometry(screen)
+        tx, ty, ts = self._target_core_geometry()
+        self._target_x, self._target_y, self._target_side = tx, ty, ts
+        self._current_x, self._current_y, self._current_side = tx, ty, ts
+        self._apply_core_geometry()
         self.show()
         if not self._layer_ready:
             # Keep the transparent surface only; no core before layer attach.
@@ -221,7 +326,7 @@ class VoiceHUD(QWidget):
         if not self.isVisible() or not self.core.isVisible():
             self.show_for_screen(self._screen)
         else:
-            self._layout_core()
+            self._update_target_geometry(animate=True)
 
     def shutdown(self) -> None:
         self._hide_now()
@@ -276,10 +381,4 @@ class VoiceHUD(QWidget):
         super().hide()
 
     def _layout_core(self) -> None:
-        lr = self.rect()
-        if lr.width() <= 0 or lr.height() <= 0:
-            return
-        side = int(lr.height() * self._size_percent / 100.0)
-        side = max(1, min(side, lr.width()))
-        self.core.setFixedSize(side, side)
-        self.core.move((lr.width() - side) // 2, (lr.height() - side) // 2)
+        self._update_target_geometry(animate=False)
