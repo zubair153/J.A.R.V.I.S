@@ -13,13 +13,13 @@ Local AI · Voice interaction · Smart home · System automation · Python
 </div>
 
 <p align="center">
-  <img src="crimson_core.png"
+  <img src="red.png"
        alt="J.A.R.V.I.S. AI Energy Core"
        width="750">
 </p>
 
 <p align="center">
-  <img src="arc_reactor.png"
+  <img src="blue.png"
        alt="J.A.R.V.I.S. Arc Reactor"
        width="450">
 </p>
