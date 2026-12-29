@@ -12,6 +12,13 @@ Local AI · Voice interaction · Smart home · System automation · Python
 
 </div>
 
+<p align="center">
+  <img src="assets/crimson_core.png" alt="J.A.R.V.I.S." width="600">
+</p>
+<p align="center">
+  <img src="assets/arc_reactor.png" alt="J.A.R.V.I.S." width="600">
+</p>
+
 ---
 
 ## Overview
