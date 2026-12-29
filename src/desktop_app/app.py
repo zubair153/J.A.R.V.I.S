@@ -4554,24 +4554,10 @@ def main() -> int:
             debug_log(f"Model recommendation settings unavailable: {exc}", "desktop")
 
         if _provider_cfg is not None:
-            splash.set_status("Checking model recommendations...")
-            unlisted_models = check_model_support(_provider_cfg)
-            if unlisted_models:
-                splash.hide()
-                roles = ", ".join(unlisted_models)
-                print(f"⚠️ Models outside the recommended list: {roles}", flush=True)
-                debug_log(f"Model recommendation advice shown for {roles}", "desktop")
-                if show_unsupported_model_dialog(unlisted_models, _provider_cfg):
-                    print("🔧 Opening setup wizard to change models...", flush=True)
-                    if not _run_setup_wizard():
-                        print("⚠️ Setup wizard cancelled, exiting", flush=True)
-                        return 0
-                splash.show()
-                splash.set_status("Model check complete!")
-                app.processEvents()
+            # Keep model checks silent and non-blocking so Jarvis starts directly.
+            debug_log("Model recommendation check skipped for direct launch", "desktop")
 
         splash.set_status("Loading Jarvis...")
-        print("Initializing JarvisSystemTray...", flush=True)
         tray_instance = JarvisSystemTray(
             ollama_runtime_ownership=ollama_runtime_ownership,
         )
