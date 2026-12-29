@@ -1,348 +1,756 @@
-<div align="center">
+# J.A.R.V.I.S. – Personal AI Assistant
 
-# Jarvis
+<div align="center">
 
 ### Your intelligence. Your hardware.
 
-A private, local-first AI assistant with voice and text chat.<br>
-Talk naturally, as if Jarvis were a third person in the room.
+A personal, voice-controlled AI assistant inspired by Iron Man's J.A.R.V.I.S.
 
-**Voice-first · Local AI · Personal memory · No subscription**
+Local AI · Voice interaction · Smart home · System automation · Python
 
-[**Download Jarvis →**](https://github.com/isair/jarvis/releases) &nbsp; · &nbsp; [Website](https://barissencan.com/jarvis/) &nbsp; · &nbsp; [Get started](#quick-install) &nbsp; · &nbsp; [Explore the app](#inside-jarvis) &nbsp; · &nbsp; [Support the project](#support)
+[Features](#features) · [Installation](#installation) · [LM Studio](#1-lm-studio-recommended) · [Ollama](#2-ollama-alternative) · [Voice Setup](#speech-recognition-stt) · [TTS Setup](#text-to-speech-tts) · [Hardware](#hardware)
 
 </div>
 
 ---
 
-## An assistant that lives with you, not in the cloud
+## Overview
 
-Jarvis is built to be part of the conversation. Talk through an idea, discuss plans with a friend, then ask “Jarvis, what do you think?” While listening, it keeps a short, temporary rolling transcript of nearby speech so it can join an ongoing conversation using what was just discussed.
+J.A.R.V.I.S. is a personal AI assistant designed to run on your own hardware.
 
-Address Jarvis by name anywhere in a sentence and follow up naturally. If Jarvis misses a short reply, say its name again. Speech recognition, language models and speech synthesis run on hardware you control.
+The project combines local language models, speech recognition, text-to-speech, system automation and a futuristic desktop interface.
 
-Your diary and knowledge graph stay on your computer. Speech and chat models run locally when you use a local model server. Sensitive information is redacted before reaching model context or the saved diary. Web search, weather and connected tools use the network for those requests. If a search is blocked, Jarvis can check relevant sections of Wikipedia articles for a partial answer.
+The goal is to create an assistant that can understand natural language, remember relevant conversation context, interact with your computer and control connected services.
 
-<p align="center">
-  <img src="docs/img/face.png" alt="Jarvis's floating amber face, with no frame or background" width="420">
-</p>
+Unlike cloud-dependent assistants, J.A.R.V.I.S. is designed around local processing and user-controlled infrastructure.
 
-<p align="center"><sub>A voice, a face, and a place in the conversation.</sub></p>
+**No subscription. No mandatory cloud AI. Your own assistant on your own hardware.**
 
-## Quick Install
+## Features
 
-**1. Download the app.** Choose your platform from [GitHub Releases](https://github.com/isair/jarvis/releases).
+### AI & Conversation
+- Local LLM integration through LM Studio.
+- Optional Ollama-based model serving where supported by the configured provider.
+- Natural German conversations.
+- Conversation context and dialogue memory.
+- One main chat model instead of multiple competing chat models.
+- Local deterministic handling for simple system commands.
 
-| Platform | Package | Open |
-| :--- | :--- | :--- |
-| macOS · Apple Silicon | `Jarvis-macOS-arm64.zip` | Extract, move to Applications, then right-click → Open |
-| macOS · Intel | `Jarvis-macOS-x64.zip` | Extract, move to Applications, then right-click → Open |
-| Windows · x64 | `Jarvis-Windows-x64.zip` | Extract, then run `Jarvis.exe` |
-| Linux · x64 | `Jarvis-Linux-x64.tar.gz` | Extract, then run `./Jarvis/Jarvis` |
+### Voice Assistant
+- F9 push-to-talk.
+- Hold the key to record and release to send.
+- Speech-to-Text through Vosk.
+- Text-to-Speech through Home Assistant.
+- Voice feedback and audio-reactive states.
+- Separate microphone and speaker configuration.
 
-Linux x64 packages are built on Ubuntu 24.04.
+### System Automation
+- System information and monitoring.
+- Application launching.
+- Volume control.
+- Extensible tool system.
+- Local system commands.
+- Optional integrations through MCP.
 
-**2. Choose your local models.** Jarvis uses exactly one chat model: `qwen3-0.6b` on [LM Studio](https://lmstudio.ai). Start LM Studio's local server on `http://127.0.0.1:1234/v1`, load that model, and leave the default settings. Speech recognition uses Vosk via Home Assistant Wyoming and TTS uses Home Assistant Pico; neither runs a model on the PC. Simple system commands are handled deterministically and never call LM Studio. Embeddings are optional and off by default.
+### Smart Home & RGB
+- Home Assistant integration.
+- MQTT support.
+- OpenRGB integration.
+- Reactive lighting effects for supported devices.
 
-**3. Make it yours.** Allow microphone access and let the first model downloads finish. When Jarvis reports that it is listening, try:
+### Desktop Interface
+- PyQt6 desktop application.
+- Iron Man-inspired visual design.
+- Central animated AI Energy Core.
+- Dark HUD interface with amber/orange accents.
+- IDLE, LISTENING, THINKING, SPEAKING and ERROR states.
 
-> “Jarvis, help me think through my day.”
+---
 
-Right-click the face or use the tray menu to open **Chat**. Text replies are silent.
+# Hardware
 
-<details>
-<summary><strong>Hardware and model choices</strong></summary>
+## Development PC
 
-Memory needs depend on model size, quantisation, context length and speech recognition. There is one chat model and no separate fast/intent model, so setup budgets only that model plus Whisper (and optional embeddings if you enable them). Apple Silicon uses unified memory; other GPUs use dedicated VRAM. Saved model choices are preserved, and insufficient memory shows CPU fallback guidance.
+J.A.R.V.I.S. is developed and tested on the following hardware:
 
-| Role | Model |
-| :--- | :--- |
-| Chat / planning / replies | `qwen3-0.6b` on LM Studio |
-| Voice intent / tool routing | deterministic local code (no model) |
-| Embeddings (optional) | `nomic-embed-text`, disabled by default |
-| Speech recognition | Vosk on Home Assistant/Pi |
-| Speech synthesis | Home Assistant Pico TTS on the Pi |
+| Component | Hardware |
+|---|---|
+| CPU | AMD Ryzen 5 2400G |
+| GPU | Sapphire Radeon RX 480 Nitro+ |
+| GPU Memory | 4 GB GDDR5 |
+| RAM | 16 GB |
+| Operating System | Arch Linux |
+| Desktop Environment | KDE Plasma |
+| GUI Framework | PyQt6 |
 
-</details>
+The project is designed to work on relatively limited hardware.
 
-## What you can do
+Model performance and memory consumption depend on model size, quantization, context length and GPU offloading.
 
-- **A third person in the room.** Bring Jarvis into an ongoing conversation with friends, talk through a problem aloud, or ask it to weigh in on a decision. “Jarvis, what do you think?” draws on the recent discussion, not just that one sentence.
-- **Remember beyond one session.** Ask about past conversations, preferences and plans. Browse your local diary and knowledge graph in the Memory Viewer.
-- **Get things done.** Built-in tools cover web search, weather, time, screenshot OCR, file access, optional search across your text and Markdown folders, nutrition tracking, countdown timers (until Jarvis restarts) and optional location awareness.
-- **Know your machine.** Ask for CPU and GPU details, disk or partition usage, network addresses and throughput, OS/kernel/Plasma version, uptime, battery, running services or installed apps. Common system questions are answered locally without involving the chat model.
-- **Unlimited MCP tools, focused context.** Connect browser automation, smart-home controls and other integrations. Jarvis selects relevant tools for each request and can discover more mid-conversation, keeping unused tools out of the reply context as your toolset grows.
-- **Experimental local skills.** Reuse instructions from local `SKILL.md` packages in voice and text chat. Add a library of any size; Jarvis searches descriptions and loads relevant instructions and references within a bounded reply context.
-- **Dictate into other apps.** Hold a hotkey, speak, then release to paste locally transcribed text. See the [platform limitations](#known-limitations) first.
-- **Type when you need to.** The companion chat shares your voice conversation and memory. Text replies are silent, and you can rewind a sent message to regenerate from that point.
-- **Optional background work.** Enable Background Tasks in Settings to queue work locally, follow results and cancel requests. Off by default.
+## Additional Hardware
 
-### Bring Jarvis into the discussion
+The voice infrastructure can run separately from the main PC.
 
-> **You:** We could have a picnic tomorrow.
->
-> **A friend:** Depends on the weather. Should we plan something indoors instead?
->
-> **You:** Jarvis, what do you think?
+| Device | Role |
+|---|---|
+| Raspberry Pi 4 | Home Assistant and voice services |
+| Vosk | Speech recognition |
+| Home Assistant Wyoming | Speech service communication |
+| Home Assistant Pico TTS | Speech synthesis |
+| OpenRGB-compatible devices | RGB lighting |
 
-Jarvis can use the recent conversation to understand that you are asking about the weather for the picnic, rather than treating the last sentence as an isolated question. This is the experience it is built around. Personalised requests can also draw on saved conversation history when no external tools are needed. How reliably it understands the context depends on speech recognition and your chosen model; see the [evaluation results](EVALS.md).
+This architecture keeps speech recognition and speech synthesis off the main PC when configured through the Raspberry Pi.
 
-## Inside Jarvis
+---
 
-Keep setup, activity and settings within reach.
+# Installation
 
-### A guided start
+## Requirements
 
-Choose the runtime that fits your machine. Setup walks through local models, speech and optional capabilities without requiring you to edit a configuration file.
+- Linux, Windows or macOS (depending on package and platform support).
+- Python 3.11 or newer for source installations.
+- A local model server.
+- A compatible chat model.
+- Microphone and speakers for voice interaction.
+- Optional: Home Assistant, Raspberry Pi and OpenRGB.
 
-<p align="center">
-  <img src="docs/img/setup-provider.png" alt="Current setup wizard with separate cards for Ollama and an OpenAI-compatible local server" width="900">
-</p>
-
-### Progress you can actually follow
-
-The Logs window keeps ordinary events readable. Downloads have a separate card with transferred bytes, percentage, speed and remaining time when the downloader provides them. Loading and warmup are distinct stages.
-
-The desktop HUD keeps the AI core central with four compact status cards, a live CPU/RAM/GPU/disk/network strip and a performance strip for the latest completed request. It shows answer time, first spoken word, total response, total request and the STT, LLM, TTS and playback stages, plus last-20 averages. A missing or failed component turns the core and its status label to ERROR instead of showing a stale or invented value. **Details** opens component timings, recent requests and the JSONL log; the HUD does not render transcripts or an activity timeline.
-
-<p align="center">
-  <img src="docs/img/logs.png" alt="Jarvis Logs showing a speech model download at 48 percent, transferred bytes, speed, remaining time and a yellow optional-location warning" width="900">
-</p>
-
-### Your setup, without the JSON
-
-Choose models, tune speech recognition, configure tools and enable Low Power Mode from **Settings** in the tray menu.
-
-<p align="center">
-  <img src="docs/img/settings-window.png" alt="Jarvis Settings with a category sidebar and speech recognition controls" width="900">
-</p>
-
-### Peripheral lighting (OpenRGB)
-
-Jarvis can drive RGB keyboards and mice through OpenRGB's official local SDK. Enable **OpenRGB Integration** in **Settings → Features**, set the host and port (defaults `127.0.0.1` and `6742`), and start OpenRGB with its server enabled. Jarvis detects devices by their real names and uses the active Jarvis core theme for colour; SPEAKING follows the actual TTS audio, THINKING and LISTENING use their own effects, IDLE breathes, and ERROR is solid red before returning to the previous state when Jarvis shuts down.
-
-The RGB status row shows the connection, device count, active state, base colour and errors. Use the test-colour button to preview a colour and the reconnect button to re-detect devices after OpenRGB restarts. RGB is optional: if OpenRGB is unavailable, Jarvis continues without it, and lighting never blocks the interface, audio or push-to-talk. Support depends on OpenRGB and the device firmware; Jarvis does not install udev rules or change saved device profiles.
-
-When OpenRGB Integration is enabled and no server is listening on `127.0.0.1:6742`, Jarvis starts the installed Flatpak server automatically in the background (`flatpak run org.openrgb.OpenRGB --server`) without a terminal window or root. It waits for the TCP port with a bounded timeout and only then connects. If a server is already running, Jarvis uses it as external and does not stop it when Jarvis exits. If Jarvis started the server, it stops that server on normal shutdown (SIGTERM, then a bounded force kill only if needed). If Flatpak/OpenRGB is unavailable or the server never becomes ready, Jarvis still starts; RGB status shows OFFLINE/ERROR and lighting is skipped. The existing effects, states and core-colour behaviour are unchanged.
-
-Run the read-only diagnostic to see exactly what the SDK server exposes:
+## Clone the repository
 
 ```bash
-PYTHONPATH=src .venv/bin/python scripts/diagnose_openrgb.py --host 127.0.0.1 --port 6742
+git clone YOUR_REPOSITORY_URL
+cd jarvis-pico
 ```
 
-It prints the device count and each device's manufacturer, zones, LED count and supported modes. It exits 0 when both target devices are present, 2 when a target is missing, and 1 when the server is unreachable. It never writes colors or changes profiles.
-
-<details>
-<summary>OpenRGB sees only the GPU or not the keyboard/mouse</summary>
-
-The Flatpak grants `devices=all`, but the host user and the sandbox still need udev access to the USB/HID nodes. OpenRGB 1.1's generated rules do not include the ROCCAT `1e7d:2e2c` or HyperX `0951:16be` devices, so the official rules alone may not be enough. Jarvis does not install udev rules. If you want to add them, run these commands yourself (they require sudo):
+## Start from source on Linux
 
 ```bash
-sudo mkdir -p /etc/udev/rules.d
-sudo sh -c 'flatpak run org.openrgb.OpenRGB --print-udev-rules > /etc/udev/rules.d/60-openrgb.rules'
-sudo tee /etc/udev/rules.d/99-openrgb-target-devices.rules >/dev/null <<'EOF'
-# Jarvis/OpenRGB: HyperX Alloy Elite RGB and ROCCAT Kone AIMO 16K
-SUBSYSTEMS=="usb|hidraw", ATTRS{idVendor}=="0951", ATTRS{idProduct}=="16be", TAG+="uaccess"
-SUBSYSTEMS=="usb|hidraw", ATTRS{idVendor}=="1e7d", ATTRS{idProduct}=="2e2c", TAG+="uaccess"
-EOF
-sudo udevadm control --reload-rules
-sudo udevadm trigger
+bash scripts/run_desktop_app.sh
 ```
 
-Then reconnect the devices (or reboot), restart OpenRGB with `flatpak run org.openrgb.OpenRGB --server` or the GUI's server setting, and run the diagnostic again. If the devices still do not appear, check that `flatpak info --show-permissions org.openrgb.OpenRGB` includes `devices=all`, that `lsusb` shows both devices, and that `/dev/hidraw*` and `/dev/bus/usb/...` have an ACL or group permission for your user. A root-owned node without an ACL means the udev rule did not apply. Jarvis remains optional and continues without the target devices if they stay unavailable.
-</details>
+The launcher prepares the Python environment and starts the desktop application.
 
-### A quiet companion to voice
+Use the launcher included in your checkout rather than manually starting individual Python modules.
 
-Open Chat for silent replies in the same conversation. **Pause Voice Listening** stops room transcription during meetings while chat and dictation stay available.
+---
 
-<p align="center">
-  <img src="docs/img/chat-window.png" alt="Jarvis companion chat in its rounded graphite phone-style window, showing illustrative messages and an amber composer" width="480">
-</p>
+# Local AI Model Setup
 
-## Known limitations
+J.A.R.V.I.S. uses a local model server for language generation.
 
-Jarvis is developed primarily on macOS. Windows and Linux behaviour may differ. See the [evaluation results](EVALS.md) for tested capabilities.
+There are two possible approaches:
 
-- **Accuracy and speed depend on your models and hardware.** Smaller models can miss parts of complex requests, and slow speech recognition can drop utterances.
-- **Dictation is unavailable on macOS 26+** ([#172](https://github.com/isair/jarvis/issues/172)). Linux dictation requires X11, with limited Wayland support.
-- **Global push-to-talk keys depend on the session.** Global capture works on X11 and on Wayland sessions that expose a global keyboard API. Where it is unavailable, Jarvis uses the focused-window fallback; the global key will not trigger recording while Jarvis is unfocused or minimized in that mode.
-- **Spoken “stop” can be mistaken for echo** while Jarvis is speaking ([#24](https://github.com/isair/jarvis/issues/24)).
-- **No mobile app** is available ([#17](https://github.com/isair/jarvis/issues/17)).
+1. LM Studio – recommended for the current configuration.
+2. Ollama – alternative model server, if supported by the selected Jarvis provider configuration.
 
-## Configuration
+Only one chat model should be used at a time.
 
-Most people can use **Settings** from the tray. Advanced setups can edit `~/.config/jarvis/config.json`.
+## 1. LM Studio (Recommended)
 
-Make a sustained “shhh” sound to interrupt a spoken reply. Set `shush_detection_enabled` to `false` to turn off this shortcut. Spoken stop commands remain available.
+LM Studio provides a graphical interface for downloading and running local language models.
 
-Local skills are experimental and off by default. Models can skip required
-reference reads. In Settings → Features, enable **Local Skills**
-and add **Skill Library Folders** containing skill directories, each with a
-`SKILL.md` file. Only add instructions you trust. Search matches names and
-description words; it does not translate between languages. Large instructions
-need smaller reference files (12 KiB per file, 16 KiB loaded per reply). Skills
-do not run scripts automatically or grant extra tool permissions.
+### Step 1 – Install LM Studio
 
-[**Open the configuration guide →**](docs/CONFIGURATION.md)
+Download LM Studio:
 
-The guide covers local model servers, speech recognition, Low Power Mode, voices, dictation, location, MCP integrations and troubleshooting.
+https://lmstudio.ai/
 
-### Dictation at a glance
+Install and start the application.
 
-| Platform | Default hotkey |
-| :--- | :--- |
-| Windows | Ctrl + Win |
-| macOS, where supported | Ctrl + Option |
-| Linux | Ctrl + Alt |
+### Step 2 – Download a model
 
-Hold to record and release to paste. Double-tap for hands-free recording. Optional filler-word removal, a custom dictionary and dictation history are available in Settings. macOS needs Accessibility permission; Linux requires X11, with limited Wayland support.
+Search for:
 
-### Bring your own tools
+`LiquidAI/LFM2.5-1.2B-Instruct`
 
-Connect MCP servers for browser automation, Home Assistant, GitHub, databases and more. Credentials and network access depend on the tools you choose. Review a server's permissions before enabling it.
+Choose the GGUF version and the desired quantization.
 
-[Integration examples and server settings →](docs/CONFIGURATION.md#mcp-integrations)
+Current development model:
 
-## Troubleshooting
+| Setting | Value |
+|---|---|
+| Model | LFM2.5-1.2B-Instruct |
+| Format | GGUF |
+| Quantization | Q8_0 |
+| Approximate file size | 1.25 GB |
+| Role | Main chat model |
 
-- 🔇 **Speech output unavailable:** A voice-model or dependency failure disables speech output for the current run. Check the reason in Logs, correct the voice model settings or missing dependencies, then restart Jarvis.
+The model file size is not the same as its total runtime memory requirement.
 
-- 🔊 **Piper download interruptions:** Connection resets and timeouts receive bounded retries. If they persist, check connectivity and restart Jarvis; completed voice files are retained. Certificate errors require correcting the trust configuration.
+### Step 3 – Load the model
 
-- 📥 **Whisper download failures:** Faster-whisper downloads have a five-minute limit. Restart Jarvis after a crash or timeout to resume the download and keep using cached models offline. For incomplete models, Logs names the required files that are missing or empty.
-- 🎤 **Whisper cache errors:** Jarvis attempts one clean download recovery per startup. If it fails, check connectivity and free disk space, then follow the printed cache guidance and restart. Device fallbacks retain files downloaded during recovery.
+1. Open the model in LM Studio.
+2. Load it into memory.
+3. Open the Developer / Local Server section.
+4. Start the local OpenAI-compatible server.
+5. Check that the server is listening.
 
-- 💾 **Whisper cannot allocate memory:** Close other applications or choose a smaller Whisper model in Settings, then restart Jarvis.
+Current development configuration:
 
-<details>
-<summary><strong>Selected or default microphone unavailable</strong></summary>
-
-Device numbers can change when you connect or disconnect a display, headset or dock. If the saved number is missing or belongs to a playback device, Jarvis stops before recording. In Jarvis Settings, choose an available microphone or **System Default** under **Input Device**, then restart Jarvis. Check your system’s default recording input if you use **System Default**.
-
-</details>
-
-<details>
-<summary><strong>Bluetooth microphone will not start</strong></summary>
-
-Select the headset's microphone/input profile in Settings, not its playback device. Jarvis uses the selected input for listening and dictation, tries compatible mono, stereo and device-native capture formats, then converts multichannel input to mono for speech recognition. If that input is unavailable, select another microphone in Settings. If capture still fails, check that the microphone works in your system's recorder and share the error from Logs; Bluetooth driver/profile limitations can still prevent capture.
-
-</details>
-
-<details>
-<summary><strong>Listening, but speech is not recognised</strong></summary>
-
-Settings shows each microphone's audio API so you can distinguish same-named inputs. Check that the selected microphone works in your system's recorder. When reporting a problem, include the selected device, Capture format and Input signal lines from Logs after trying a spoken request. These show signal levels and counts without recording audio; enable voice debug for continuous diagnostics.
-
-</details>
-
-<details>
-<summary><strong>Linux says Listening, but never hears speech</strong></summary>
-
-Check Logs for missing-callback or silent-input warnings. Verify the recording source and mute state in PipeWire/PulseAudio, and select a microphone rather than an output monitor. Set `JARVIS_VOICE_DEBUG=1` for capture-level diagnostics. See the [troubleshooting guide](docs/CONFIGURATION.md#troubleshooting).
-
-</details>
-
-<details>
-<summary><strong>Downloads look paused</strong></summary>
-
-Open **Logs** from the tray. The progress card shows transfer details when available and elapsed waiting time when updates pause. After downloading, loading the model into memory is a separate step.
-
-</details>
-
-<details>
-<summary><strong>The chat model is not loaded yet</strong></summary>
-
-Jarvis has one chat model and does not warm it up at startup. LM Studio loads `qwen3-0.6b` on the first chat request; a cold load can take a few seconds. If LM Studio is stopped or the model is missing, Jarvis shows a clear error instead of a fake reply. Simple deterministic commands still work without the model.
-
-</details>
-
-<details>
-<summary><strong>The Mac gets warm, or I want lower background usage</strong></summary>
-
-Enable **Settings → Features → Low Power Mode**. It keeps speech recognition ready and avoids unnecessary background work; the single chat model still loads on demand. The first model request after idle may take longer.
-
-</details>
-
-[More troubleshooting →](docs/CONFIGURATION.md#troubleshooting)
-
-## For Developers
-
-<details>
-<summary><strong>Run from source</strong></summary>
-
-Source installations require Python 3.11 or later.
-
-```bash
-git clone https://github.com/isair/jarvis.git
-cd jarvis
-
-# macOS
-bash scripts/run_macos.sh
-
-# Windows (PowerShell, with Micromamba)
-pwsh -ExecutionPolicy Bypass -File scripts\run_windows.ps1
-
-# Linux
-bash scripts/run_linux.sh
+```text
+Host: localhost
+Port: 8888
+API endpoint: http://localhost:8888/v1
 ```
 
-Running from source also enables Chatterbox TTS. Piper works in both packaged and source installations.
+LM Studio commonly uses port 1234 by default. This project currently uses port 8888, so make sure the Jarvis configuration and LM Studio server use the same port.
 
-Home Assistant Pico TTS synthesizes audio on the Raspberry Pi/Home Assistant and downloads the MP3 for local playback. Playback uses `mpg123`; install it if needed (`sudo apt install mpg123` on Debian/Ubuntu). The token file and TTS entity are configured under Settings → Text-to-Speech.
+### Step 4 – Configure Jarvis
 
-</details>
+Open:
 
-<details>
-<summary><strong>Refresh the screenshots</strong></summary>
-
-With the desktop dependencies installed in your Python environment:
-
-```bash
-PYTHONPATH=src python scripts/capture_readme_screenshots.py
+```text
+~/.config/jarvis/config.json
 ```
 
-The capture script uses the real widgets and illustrative data, isolates configuration in a temporary directory, and blocks network connections and background workers. It does not launch the daemon or use personal conversations. Keep screenshots on separate rows at readable widths.
+Set the chat model and endpoint to match your loaded LM Studio model.
 
-</details>
-
-[Evaluation results](EVALS.md) · [Report a bug](https://github.com/isair/jarvis/issues) · [Contribute](https://github.com/isair/jarvis/pulls)
-
-## Privacy & Storage
-
-Local AI is the default, not a paid upgrade. No cloud AI service is required.
-
-- **Local files:** browsing and edits stay inside your home directory. Optional document search reads only text and Markdown folders you explicitly enable.
-- **Conversation memory:** stored locally under `~/.local/share/jarvis`.
-- **Sensitive information:** redacted before model context and saved diary entries. The in-memory chat still shows what you typed.
-- **Network boundaries:** model downloads, web tools and enabled integrations can make network requests. An external model endpoint receives the requests you send to it.
-
-<details>
-<summary><strong>Reduce optional network access</strong></summary>
-
-Use a local model endpoint, download the required models first, disable web tools and leave MCP integrations empty. These settings turn off search and automatic location detection:
+Current model configuration:
 
 ```json
 {
-  "web_search_enabled": false,
-  "wikipedia_fallback_enabled": false,
-  "brave_search_api_key": "",
-  "mcps": {},
-  "location_auto_detect": false,
-  "location_cgnat_resolve_public_ip": false,
-  "location_enabled": false
+  "llm_chat_model": "lfm2.5-1.2b-instruct",
+  "ollama_chat_model": "lfm2.5-1.2b-instruct",
+  "fast_model": "lfm2.5-1.2b-instruct",
+  "llm_base_url": "http://localhost:8888/v1"
 }
 ```
 
-These options are not a network firewall. Other online tools and app update checks may still use the network; enforce network restrictions separately if required.
+The model identifier must match the model ID exposed by your LM Studio server. If LM Studio reports a different ID, use that exact ID.
 
-</details>
+Restart Jarvis after changing the configuration.
 
-## Support
+### Step 5 – Test the connection
 
-Jarvis is **free for personal use**. For commercial use, [get in touch](mailto:baris@writeme.com).
+Try  questions:
 
-If it earns a place on your desktop, help keep it growing.
+Check the Jarvis logs for the configured endpoint and successful model responses.
 
-[**Sponsor on GitHub**](https://github.com/sponsors/isair) · [Buy a coffee](https://ko-fi.com/isair) · [Join the discussion](https://github.com/isair/jarvis/discussions)
+### Parallel Requests
+
+For a small local setup, start with one concurrent prediction if your LM Studio version exposes that setting.
+
+This avoids unnecessary simultaneous model workloads.
+
+---
+
+## 2. Ollama (Alternative)
+
+Ollama is another way to run language models locally.
+
+Website:
+
+https://ollama.com/
+
+### Step 1 – Install Ollama
+
+On Linux, follow the official installation instructions:
+
+https://ollama.com/download
+
+Check the installation:
+
+```bash
+ollama --version
+```
+
+### Step 2 – Download a model
+
+For example:
+
+```bash
+ollama pull qwen3:0.6b
+```
+
+List available models:
+
+```bash
+ollama list
+```
+
+### Step 3 – Start Ollama
+
+```bash
+ollama serve
+```
+
+The default local API endpoint is:
+
+```text
+http://localhost:11434
+```
+
+### Step 4 – Configure Jarvis
+
+Choose the Ollama provider in Jarvis if your current version exposes it.
+
+Use the model name returned by:
+
+```bash
+ollama list
+```
+
+For an OpenAI-compatible provider, configure the appropriate compatible endpoint only if that provider is supported by your Jarvis configuration.
+
+**Important:** Do not configure LM Studio and Ollama as two simultaneously active chat backends. Choose one provider and make sure its endpoint and model ID match.
+
+### LM Studio vs. Ollama
+
+| Feature | LM Studio | Ollama |
+|---|---|---|
+| Local inference | Yes | Yes |
+| Graphical interface | Yes | Optional |
+| Model downloads | Yes | Yes |
+| Local API | Yes | Yes |
+| Model management | GUI | CLI / API |
+| Current Jarvis setup | Recommended | Alternative |
+
+---
+
+# Speech Recognition (STT)
+
+Speech-to-Text converts spoken language into text.
+
+J.A.R.V.I.S. uses Vosk through Home Assistant's Wyoming integration.
+
+This allows speech recognition to run on a separate device instead of using the main PC's CPU or GPU.
+
+## Architecture
+
+```text
+Microphone
+    |
+    v
+Jarvis Desktop
+    |
+    v
+Home Assistant / Wyoming
+    |
+    v
+Vosk Speech Recognition
+    |
+    v
+Recognized Text
+    |
+    v
+Jarvis AI
+```
+
+## Step 1 – Prepare Home Assistant
+
+Install Home Assistant on your Raspberry Pi or another supported system.
+
+https://www.home-assistant.io/installation/
+
+## Step 2 – Install Wyoming and Vosk
+
+Install the Wyoming integration in Home Assistant and configure a Vosk speech-to-text service.
+
+Official projects:
+
+- Home Assistant: https://www.home-assistant.io/
+- Wyoming: https://github.com/rhasspy/wyoming
+- Vosk: https://alphacephei.com/vosk/
+
+Choose a German Vosk model if you primarily speak German.
+
+The Vosk service must be reachable from the computer running Jarvis.
+
+## Step 3 – Configure the connection
+
+Jarvis needs the IP address and port of the Wyoming speech service.
+
+Example:
+
+```text
+Host: YOUR_RASPBERRY_PI_IP
+Port: 10400
+Engine: Home Assistant Vosk
+```
+
+Replace the example IP with your Raspberry Pi's actual local IP address.
+
+Make sure both devices can communicate over your local network and that the required port is reachable.
+
+## Step 4 – Test speech recognition
+
+Start Jarvis and hold F9.
+
+1. Press F9 to start recording.
+2. Speak a sentence.
+3. Release F9 to send it.
+4. Check the transcript in the activity logs.
+
+Example:
+
+```text
+Jarvis, how is the weather today?
+```
+
+The recognized text should appear in the logs before the AI processes the request.
+
+---
+
+# Text-to-Speech (TTS)
+
+Text-to-Speech converts Jarvis responses into spoken audio.
+
+The current development setup uses Home Assistant Pico TTS on the Raspberry Pi.
+
+This keeps speech synthesis separate from the main PC.
+
+## Architecture
+
+```text
+Jarvis AI Response
+        |
+        v
+Home Assistant TTS
+        |
+        v
+Pico Speech Engine
+        |
+        v
+Generated Audio
+        |
+        v
+Jarvis Desktop Speakers
+```
+
+## Step 1 – Configure Home Assistant TTS
+
+Install and configure the supported Home Assistant Pico TTS integration or service.
+
+Check that the TTS service is available in Home Assistant.
+
+## Step 2 – Configure Jarvis
+
+Open Jarvis Settings and select:
+
+```text
+Text-to-Speech: Home Assistant
+```
+
+Configure the required Home Assistant connection, credentials and TTS entity according to your installation.
+
+## Step 3 – Test speech output
+
+Ask Jarvis:
+
+```text
+Hello Jarvis, introduce yourself.
+```
+
+Jarvis should generate a response, send it to Home Assistant TTS and play the returned audio through the PC's configured audio output.
+
+### STT and TTS are separate
+
+| Component | Technology | Purpose |
+|---|---|---|
+| STT | Vosk | Understand speech |
+| Communication | Wyoming | Connect speech services |
+| TTS | Pico | Generate speech |
+| AI | LFM2.5 | Generate answers |
+| Playback | PC audio | Play Jarvis voice |
+
+---
+
+# Push-to-Talk
+
+J.A.R.V.I.S. supports physical push-to-talk using F9.
+
+The default interaction is:
+
+```text
+Press F9
+   |
+   v
+Start recording
+   |
+   v
+Speak
+   |
+   v
+Release F9
+   |
+   v
+Send transcript to Jarvis
+   |
+   v
+Generate response
+   |
+   v
+Speak response
+```
+
+The microphone remains closed when Jarvis is idle in exclusive PTT mode.
+
+This avoids continuously recording audio when the assistant is not being used.
+
+---
+
+# Desktop Interface – Energy Core
+
+The desktop interface is inspired by the holographic technology from Iron Man.
+
+The central Energy Core is the visual focus of the application.
+
+### Visual states
+
+| State | Description |
+|---|---|
+| IDLE | Calm core animation |
+| LISTENING | Red listening effect |
+| THINKING | Processing animation |
+| SPEAKING | Audio-reactive core |
+| ERROR | Error indication |
+
+The interface uses PyQt6 and is designed to remain lightweight.
+
+---
+
+# OpenRGB Integration
+
+J.A.R.V.I.S. includes an optional OpenRGB integration.
+
+It can control compatible keyboards, mice and other RGB devices.
+
+Official website:
+
+https://openrgb.org/
+
+The integration uses the local OpenRGB SDK server.
+
+Default connection:
+
+```text
+Host: 127.0.0.1
+Port: 6742
+```
+
+Current intended lighting behaviour:
+
+- IDLE: Uses the selected core theme.
+- LISTENING: Red.
+- THINKING: Dedicated processing effect.
+- SPEAKING: Brightness reacts to TTS audio.
+- ERROR: Red error effect.
+
+Enable the integration in Jarvis Settings.
+
+Device support depends on OpenRGB, device firmware and operating-system permissions. A running OpenRGB server does not necessarily mean that all devices have been detected.
+
+---
+
+# Project Structure
+
+The project is organized into separate components for the desktop application, AI communication, voice services and integrations.
+
+```text
+jarvis-pico/
+|
+├── src/
+|   └── ...
+|
+├── scripts/
+|   ├── run_desktop_app.sh
+|   └── ...
+|
+├── docs/
+|   └── ...
+|
+├── tests/
+|   └── ...
+|
+└── README.md
+```
+
+The exact structure may change during development.
+
+---
+
+# Configuration
+
+Most settings can be changed through the Jarvis Settings interface.
+
+The main configuration file is:
+
+```text
+~/.config/jarvis/config.json
+```
+
+Important configuration areas include:
+
+- Chat model and API endpoint.
+- Speech recognition.
+- Text-to-speech.
+- Audio input and output.
+- Push-to-talk.
+- Home Assistant.
+- OpenRGB.
+- Performance settings.
+- Optional integrations.
+
+Make a backup before manually editing the configuration:
+
+```bash
+cp ~/.config/jarvis/config.json \
+   ~/.config/jarvis/config.json.backup
+```
+
+Restart Jarvis after changing settings that are loaded only at startup.
+
+---
+
+# Performance and Resource Usage
+
+J.A.R.V.I.S. is developed with limited hardware resources in mind.
+
+The current setup separates different workloads:
+
+| Workload | Runs on |
+|---|---|
+| Language model | Main PC / GPU or CPU |
+| Speech recognition | Raspberry Pi |
+| Speech synthesis | Raspberry Pi |
+| Desktop interface | Main PC |
+| RGB control | Main PC |
+| Smart home | Raspberry Pi |
+
+Actual resource consumption depends on the selected model, quantization, context length and inference settings.
+
+A smaller model does not automatically mean lower total memory usage in every configuration.
+
+For systems with limited VRAM:
+
+- Use a model appropriate for the available memory.
+- Avoid loading multiple chat models.
+- Start with a small context window.
+- Monitor GPU temperature and memory usage.
+- Keep speech services on separate hardware when possible.
+
+---
+
+# Troubleshooting
+
+## LM Studio connection failed
+
+Check:
+
+1. Is LM Studio running?
+2. Is the model loaded?
+3. Is the local server running?
+4. Does the port match the Jarvis configuration?
+5. Does the model ID match?
+
+Check the API endpoint:
+
+```bash
+curl http://localhost:8888/v1/models
+```
+
+If the server uses another port, replace `8888` with the configured port.
+
+## Ollama connection failed
+
+Check the service:
+
+```bash
+ollama list
+```
+
+Check the local API:
+
+```bash
+curl http://localhost:11434/api/tags
+```
+
+Make sure Jarvis is configured for the correct provider and model.
+
+## Speech recognition does not work
+
+Check:
+
+- Is the microphone available?
+- Is the selected input device correct?
+- Is the Wyoming service running?
+- Is the Raspberry Pi reachable?
+- Is the configured port correct?
+- Does the Vosk service have a German model loaded?
+
+## Jarvis does not speak
+
+Check:
+
+- Is Home Assistant reachable?
+- Is the Pico TTS service available?
+- Is the TTS entity correctly configured?
+- Can the PC play audio?
+- Is the selected output device correct?
+
+## OpenRGB does not detect devices
+
+Check:
+
+- Is the OpenRGB SDK server running?
+- Is the port correct?
+- Are the devices supported?
+- Does OpenRGB have permission to access the USB/HID devices?
+
+Jarvis can continue running without RGB devices.
+
+---
+
+# Development Status
+
+J.A.R.V.I.S. is actively developed.
+
+Current development goals:
+
+- More natural German conversations.
+- Better context handling.
+- More reliable tool selection.
+- Improved speech recognition.
+- Faster local inference.
+- Better resource management.
+- Improved Energy Core animations.
+- More reliable smart-home integration.
+
+Features and configuration options may change as development continues.
+
+---
+
+# Privacy
+
+Local processing is a core design goal.
+
+- Local language models can run without sending prompts to a cloud AI provider.
+- Speech recognition can run on your own Raspberry Pi.
+- TTS can run through your local Home Assistant installation.
+- Conversation memory is stored locally.
+- External web search and connected services require network access.
+
+The privacy characteristics depend on the configured model server, integrations and tools.
+
+---
+
+# Philosophy
+
+J.A.R.V.I.S. is more than a chatbot.
+
+The goal is to build a personal assistant that can listen, understand, communicate, remember relevant information and interact with the real world.
+
+Inspired by Iron Man.
+
+Built with Python.
+
+Powered by local AI.
+
+Designed for your own hardware.
+
+<div align="center">
+
+### J.A.R.V.I.S.
+
+**Your intelligence. Your hardware. Your assistant.**
+
+</div>
