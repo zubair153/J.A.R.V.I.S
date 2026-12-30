@@ -2262,8 +2262,8 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
     )
 
     _skip_planner = (
-        _router_said_no_tools
-        and _query_word_count <= 8
+        (_router_said_no_tools or _reply_only_no_tools)
+        and _query_word_count <= 12
         and getattr(cfg, "planner_enabled", True)
         and not _MEMORY_CUE_RE.search(redacted)
     )
@@ -3414,6 +3414,10 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
         return request is None or resolve_record_plan(request, _record_plan).status != 'complete'
 
     def _completion_evidence_missing() -> bool:
+        # Simple questions (greetings, math, explanations) never need tool
+        # execution evidence — the model can answer from its own knowledge.
+        if _reply_only_no_tools:
+            return False
         current_results = messages[user_msg_index + 1:]
         _control_or_skill = {"stop", "toolSearchTool"} | SKILL_TOOLS
 
@@ -4617,7 +4621,12 @@ def run_reply_engine(db: "Database", cfg, tts: Optional[Any],
             f"status={exc.status} error={exc.error_type} detail={exc.detail}",
             "llm",
         )
-        print(f"  ❌ {LLM_UNAVAILABLE_REPLY}", flush=True)
+        if exc.error_type == "no_model_loaded":
+            print(f"  ❌ Kein Modell in LM Studio geladen. Bitte ein Modell laden.", flush=True)
+        elif exc.error_type == "context_overflow":
+            print(f"  ❌ Anfrage zu lang für den Kontext. Bitte kürzer formulieren.", flush=True)
+        else:
+            print(f"  ❌ {LLM_UNAVAILABLE_REPLY}", flush=True)
         reply = LLM_UNAVAILABLE_REPLY
     except Exception as exc:
         if owns_performance:

@@ -571,6 +571,14 @@ def looks_reply_only(text: str) -> bool:
         re.IGNORECASE,
     ):
         return True
+    # Math / calculation questions — answer directly, no tools.
+    if re.search(
+        r"\b(?:berechne|rechne|calculate|compute|wie viel ist|was ist \d|"
+        r"\d\s*[\+\-\*\/×÷]\s*\d)\b",
+        normalised,
+        re.IGNORECASE,
+    ):
+        return True
     # Conversational requests that need no tool.
     if re.search(
         r"\b(?:erzähl\w*|tell me|stell mir|frag mich|frag mich|"
@@ -579,7 +587,18 @@ def looks_reply_only(text: str) -> bool:
         r"was denkst|what do you think|what should i|"
         r"schwierige frage|interesting fact|interessanter fakt|"
         r"gedicht|poem|auswendig|memoris|"
-        r"idee|idea|meinung|opinion)\b",
+        r"idee|idea|meinung|opinion|wie geht|how are you|how are things)\b",
+        normalised,
+        re.IGNORECASE,
+    ):
+        return True
+    # Greeting + question combos (e.g. "hallo wie gehts dir") — no tools needed.
+    if re.search(
+        r"\b(?:hallo|hi|hey|guten (?:morgen|tag|abend)|moin|servus)\b",
+        normalised,
+        re.IGNORECASE,
+    ) and not re.search(
+        r"\b(?:wetter|weather|uhrzeit|zeit|nachrichten|news|suche|search)\b",
         normalised,
         re.IGNORECASE,
     ):

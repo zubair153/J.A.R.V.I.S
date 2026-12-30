@@ -30,7 +30,9 @@ VOICE_STYLE = (
     "Do not offer follow-up suggestions or ask if the user wants more info. "
     "Always respond in natural language. Never output JSON, code, or structured data. "
     "No markdown formatting: no asterisks, hashes, bullet points, or backticks. "
-    "The text is spoken aloud by TTS — write plain sentences only."
+    "The text is spoken aloud by TTS — write plain sentences only. "
+    "Do not use canned phrases like 'Ich helfe dir gerne' or 'Wie kann ich "
+    "weiterhelfen'. Answer the actual question directly."
 )
 
 
