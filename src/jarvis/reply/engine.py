@@ -58,12 +58,12 @@ def _chat_tool_payload(use_text_tools, tools_json_schema, tool_schemas, max_turn
     return tools_schema, extra_options
 
 
-_CONTEXT_RESPONSE_RESERVE = 512
-_CONTEXT_BUDGET = max(3072, CHAT_CONTEXT_TOKENS - _CONTEXT_RESPONSE_RESERVE)
-_MAX_PROMPT_TOOLS = 8
-_MAX_MEMORY_CHARS = 6000
-_MAX_RECENT_MESSAGES = 4
-_MAX_RECENT_CONTENT_CHARS = 1000
+_CONTEXT_RESPONSE_RESERVE = 256
+_CONTEXT_BUDGET = max(2048, CHAT_CONTEXT_TOKENS - _CONTEXT_RESPONSE_RESERVE)
+_MAX_PROMPT_TOOLS = 4
+_MAX_MEMORY_CHARS = 3000
+_MAX_RECENT_MESSAGES = 2
+_MAX_RECENT_CONTENT_CHARS = 500
 _CONTEXT_OVERFLOW_REPLY = (
     "Die Anfrage ist zu lang für den verfügbaren Kontext. "
     "Bitte kürze sie oder teile sie in Teilen."
@@ -2703,7 +2703,10 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
     # Opt-in/out via `memory_digest_enabled` (default: auto-on for SMALL).
     digest_cfg = getattr(cfg, "memory_digest_enabled", None)
     if digest_cfg is None:
-        digest_enabled = (detect_model_size(cfg.llm_chat_model) == ModelSize.SMALL)
+        # Disable memory digest by default for speed. Raw (trimmed) memory
+        # context is used instead, which keeps the model informed without
+        # an extra LLM round-trip.
+        digest_enabled = False
     else:
         digest_enabled = bool(digest_cfg)
 
