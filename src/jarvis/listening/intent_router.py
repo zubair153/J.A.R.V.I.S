@@ -199,7 +199,7 @@ _FUNCTION_WORDS = frozenset({
 _COMPLETE_SHORT = frozenset({
     "ja", "nein", "doch", "genau", "stimmt", "okay", "ok", "jep",
     "danke", "danke schoen", "vielen dank", "thx", "thanks", "bitte",
-    "hallo", "hi", "hey", "hello", "guten tag", "guten morgen", "guten abend",
+    "hallo", "halo", "hallöchen", "hi", "hey", "hello", "guten tag", "guten morgen", "guten abend",
     "moin", "servus", "tschuess", "bye", "goodbye", "auf wiedersehen",
     "ram", "arbeitsspeicher", "memory", "speicher", "cpu", "prozessor",
     "disk", "platte", "speicherplatz", "laufwerke", "temperatur", "prozesse",
@@ -273,11 +273,24 @@ def transcript_is_unreliable(text: str) -> bool:
     return False
 
 
+_CLARIFICATION_REPLIES = (
+    "Das habe ich nicht ganz verstanden. Kannst du die Anfrage präzisieren?",
+    "Da fehlt mir noch der Kontext. Was meinst du genau?",
+    "Kannst du das etwas ausführlicher sagen?",
+    "Hmm, damit kann ich gerade nichts anfangen. Sag mir bitte, worum es geht.",
+)
+
+_clarification_counter = [0]
+
+
 def clarification_reply(text: str) -> str:
     """Short clarification for incomplete or ambiguous input."""
     if _looks_english(text):
         return "I didn't quite understand that. Could you clarify what you need?"
-    return "Das habe ich nicht ganz verstanden. Kannst du die Anfrage präzisieren?"
+    # Vary the wording so consecutive unclear inputs do not repeat the same line.
+    index = _clarification_counter[0] % len(_CLARIFICATION_REPLIES)
+    _clarification_counter[0] += 1
+    return _CLARIFICATION_REPLIES[index]
 
 
 _QUANTITY_FRAGMENTS = frozenset({
@@ -323,6 +336,9 @@ def is_incomplete_input(text: str) -> bool:
     ):
         return True
     if len(words) == 1:
+        # A lone unknown word (e.g. "Fünf", "Kern") is too ambiguous to answer
+        # without context — treat it as a fragment so Jarvis asks instead of
+        # inventing a meaning. Complete short answers and greetings still pass.
         return normalised not in _COMPLETE_SHORT
     if len(words) <= 3 and re.match(
         r"^(?:wenn|weil|dass|denk|bitte|mal|also|na|so|halt)\b", normalised
@@ -594,7 +610,7 @@ def looks_reply_only(text: str) -> bool:
         return True
     # Greeting + question combos (e.g. "hallo wie gehts dir") — no tools needed.
     if re.search(
-        r"\b(?:hallo|hi|hey|guten (?:morgen|tag|abend)|moin|servus)\b",
+        r"\b(?:hallo|halo|hallöchen|hi|hey|guten (?:morgen|tag|abend)|moin|servus)\b",
         normalised,
         re.IGNORECASE,
     ) and not re.search(

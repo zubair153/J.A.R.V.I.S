@@ -2420,6 +2420,13 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
     #   no diary search, no graph search, no digest LLM).
     plan_demands_memory = bool(action_plan) and plan_requires_memory(action_plan)
     needs_memory = not _declared_records and ((not action_plan) or plan_demands_memory)
+    # Greetings, math and simple explanation questions never need long-term
+    # memory. Skip enrichment deterministically unless the planner explicitly
+    # asked for it — this stops irrelevant memories (e.g. "vegetarian diet"
+    # loaded for a sleep question) from being injected into the prompt.
+    if not plan_demands_memory and _reply_only_no_tools:
+        needs_memory = False
+        debug_log("memory enrichment skipped: reply-only question (no memory needed)", "memory")
 
     # Recall gate: if the hot-window already carries a fresh tool result
     # covering the query topic, skip diary/graph enrichment for this turn.

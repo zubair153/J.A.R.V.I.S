@@ -119,6 +119,27 @@ def ensure_lm_studio_server(cfg, timeout_sec: float = 15.0) -> Tuple[bool, str]:
     )
 
 
+def wait_for_server(base_url: str, timeout_sec: float = 30.0) -> Tuple[bool, str]:
+    """Wait for a server that may just have started, without starting it.
+
+    Used when the initial start attempt was issued but the server was slow
+    to come up (e.g. the daemon's startup check reported "not reachable" and
+    the first chat turn arrives while LM Studio is still loading). Never
+    launches a second server process.
+    """
+    if server_reachable(base_url):
+        return True, "already running"
+    deadline = time.monotonic() + timeout_sec
+    while time.monotonic() < deadline:
+        if server_reachable(base_url):
+            return True, "started"
+        time.sleep(0.5)
+    return False, (
+        f"LM Studio server did not become reachable at {base_url} "
+        f"within {timeout_sec}s."
+    )
+
+
 # Compatibility aliases
 start_lm_studio_server = ensure_lm_studio_server
 ensure_server = ensure_lm_studio_server
