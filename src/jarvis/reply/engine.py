@@ -1846,10 +1846,19 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
         tokens = usage.get("total_tokens") if isinstance(usage, dict) else None
         if tokens is None and isinstance(usage, dict):
             tokens = usage.get("completion_tokens") or usage.get("tokens")
+        # Prompt/TTFT breakdown: callers pass the prompt size via ``_prompt_chars``
+        # captured just before the request. Keep the log line compact.
+        _prompt_chars = locals().get("_prompt_chars", None)
+        _ttft = locals().get("_llm_ttft", None)
+        _extra = ""
+        if _prompt_chars is not None:
+            _extra += f" prompt_chars={_prompt_chars}"
+        if _ttft is not None:
+            _extra += f" ttft={_ttft:.2f}s"
         debug_log(
             f"LLM response: model={model} chars={len(content)} "
             f"tool_calls={len(tool_calls)} finish={finish!r} tokens={tokens} "
-            f"elapsed={elapsed:.2f}s tools={tool_count} fallback={fallback}",
+            f"elapsed={elapsed:.2f}s tools={tool_count} fallback={fallback}{_extra}",
             "llm",
         )
 
@@ -2985,7 +2994,8 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
             else:
                 guidance.append(format_plan_block(action_plan))
 
-        if use_text_tools and tools_desc:
+        if use_text_tools and tools_desc and (_planner_ran and action_plan
+                and (len(action_plan) > 1 or _plan_has_tool_step)):
             # Text-mode calls use one JSON object protocol. External model output
             # remains subject to the parser's complete argument and identity checks.
             guidance.append("\n" + tools_desc)
@@ -2993,6 +3003,14 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
             # like `wikipedia.run` or `google.search` — gemma models have strong
             # priors to emit those even when they aren't in the tool list.
             guidance.append(_text_tool_call_guidance(list(known_tool_names)))
+        elif use_text_tools and not (_planner_ran and action_plan
+                and (len(action_plan) > 1 or _plan_has_tool_step)):
+            # Reply-only turn: the model must answer directly. Suppress the
+            # tool protocol entirely — otherwise a 1.2B model gets a ~2K-token
+            # tool syntax lecture for a simple question and starts emitting
+            # JSON tool_calls it cannot justify, or rambling on "I didn't
+            # understand" while trying to satisfy the tool format.
+            pass
         # else: tools are passed via the native tools API parameter — do not include tools_desc
         # here as well, since that confuses the model and causes it to not use tools properly.
 
@@ -3740,17 +3758,27 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                 # reduces reasoning consumption, moderate temperature keeps
                 # answers focused but not robotic.
                 _chat_extra = dict(_text_extra_options) if isinstance(_text_extra_options, dict) else {}
-                if use_text_tools:
+                if _reply_only_no_tools:
+                    # Reply-only turns need a natural conversational answer.
+                    # Raise the output ceiling so short models can finish their
+                    # sentence instead of being cut off mid-answer; keep temp
+                    # moderate for variety but not so high that wording gets
+                    # sloppy.
+                    _chat_extra.setdefault("temperature", 0.4)
+                    _chat_extra.setdefault("max_tokens", 512)
+                elif use_text_tools:
                     _chat_extra.setdefault("temperature", 0.3)
                     _chat_extra.setdefault("max_tokens", 256)
                 _request_messages = _model_messages(
                     messages, text_protocol=use_text_tools, mcp_tools=mcp_tools,
                 )
                 _llm_started = time.monotonic()
+                _prompt_chars = sum(len(str(m.get('content', ''))) for m in _request_messages)
+                _llm_ttft = None
                 debug_log(
                     f"LLM request: model={_chat_model} tools={len(_dump_tools_schema or [])} "
                     f"messages={len(_request_messages)} "
-                    f"prompt_chars={sum(len(str(m.get('content', ''))) for m in _request_messages)} "
+                    f"prompt_chars={_prompt_chars} "
                     f"timeout={float(getattr(cfg, 'llm_chat_timeout_sec', 45.0))}s",
                     "llm",
                 )
@@ -3764,6 +3792,7 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                     tools=_dump_tools_schema,
                     thinking=getattr(cfg, 'llm_thinking_enabled', False),
                 )
+                _elapsed = time.monotonic() - _llm_started
                 _log_llm_response(
                     llm_resp, _llm_started, _chat_model, len(_dump_tools_schema or []),
                 )

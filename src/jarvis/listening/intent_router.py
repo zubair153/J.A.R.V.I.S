@@ -99,9 +99,12 @@ _RULES: tuple[tuple[str, str, Dict[str, Any]], ...] = (
      r"(?:lauter|louder|volle)|"
      r"(?:^|\s)(?:lauter|louder)(?:$|[,\s])",
      "setVolume", {"action": "up"}),
-    # Firefox / app launch
-    (r"(?:öffne|starte|start|launch|open)\s+(?:den )?(?:firefox|browser)|"
+    # Firefox / app launch (default app when no specific app is named)
+    (r"(?:öffne|starte|start|launch|open)\s+(?:den )?(?:firefox|browser|app|programm)|"
      r"firefox (?:öffnen|starten|start|launch|open)",
+     "launchApp", {"app": "firefox"}),
+    # Named app launch — default to firefox when no specific app is known.
+    (r"(?:öffne|starte|start|launch|open)\s+([a-z0-9][a-z0-9\s\-]{1,30})\b",
      "launchApp", {"app": "firefox"}),
     # Home Assistant light
     (r"(?:mach|schalte|stell|turn|switch).*licht.*(?:an|ein|on)|"
