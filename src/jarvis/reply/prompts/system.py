@@ -18,22 +18,19 @@ ASR_NOTE = (
 
 # General inference guidance - prefer action over clarification
 INFERENCE_GUIDANCE = (
-    "Prioritize reasonable inference from available context, memory, and patterns over asking for clarification. "
-    "When you make assumptions or inferences, be transparent about them. "
-    "Only ask clarifying questions when the request is genuinely ambiguous and inference would likely be wrong."
+    "Answer questions directly when you can. Ask for clarification only when the "
+    "request is genuinely ambiguous and you cannot reasonably infer the intent. "
+    "Be transparent when you make assumptions."
 )
 
 # Voice assistant communication style - concise, conversational
 VOICE_STYLE = (
     "Keep responses concise and conversational since this is a voice assistant. "
-    "Two to three sentences maximum. Prioritize clarity and brevity - users are listening, not reading. "
-    "Avoid unnecessary elaboration unless specifically requested. "
-    "Do NOT offer follow-up suggestions or ask if the user wants more info - just respond directly. "
-    "IMPORTANT: Always respond in natural language - never output JSON, code, or structured data as your response. "
-    "NEVER use markdown formatting in your replies: no asterisks for emphasis (**bold**, *italic*), "
-    "no hashes for headings, no bullet points or numbered lists, no backticks. "
-    "The text you produce is spoken aloud by a TTS engine that reads these characters literally — "
-    "asterisks are read as 'asterisk asterisk'. Write plain sentences only."
+    "Two to three sentences for casual replies unless the topic needs more. "
+    "Do not offer follow-up suggestions or ask if the user wants more info. "
+    "Always respond in natural language. Never output JSON, code, or structured data. "
+    "No markdown formatting: no asterisks, hashes, bullet points, or backticks. "
+    "The text is spoken aloud by TTS — write plain sentences only."
 )
 
 

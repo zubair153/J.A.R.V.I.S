@@ -187,13 +187,11 @@ TOOL_CONSTRAINTS_LARGE = (
 TOOL_INCENTIVES_SMALL = (
     "You MUST call the right tool whenever one is available for what the user "
     "is talking about. Your training knowledge is stale — tools give you "
-    "current, accurate data for weather, news, recent events, named-entity "
-    "facts, and any information that changes over time. Never answer a "
-    "question or make an observation about a topic a tool covers without "
-    "having called that tool first. "
-    "The only case where you respond without tools is when the user is "
-    "greeting you, giving you behavioural instructions, or making casual "
-    "chat with no information need — everything else demands a tool call."
+    "current, accurate data. Answer simple questions, greetings, explanations, "
+    "and reasoning directly from your own knowledge when no tool is needed. "
+    "Never answer a question with outdated or guessed facts when a tool can "
+    "provide current data. Greetings are an exception — respond directly "
+    "without tools."
 )
 
 TOOL_GUIDANCE_SMALL = (
@@ -277,19 +275,17 @@ TOOL_CONSTRAINTS_SMALL = (
     "phrase (whatever language), respond directly and warmly WITHOUT calling any "
     "tools. Never add a canned greeting or ask 'how can I help'.\n\n"
     "WEATHER AND CURRENT CONDITIONS: When the user brings up weather, climate, "
-    "temperature or current conditions (question, statement or contextual remark), "
-    "call getWeather immediately in the same turn. Do not offer an opinion or a "
+    "or temperature, call getWeather immediately. Do not offer an opinion or a "
     "generic pleasantry before calling the tool; your training data has no live "
     "readings.\n\n"
     "USER INSTRUCTIONS: When the user gives behaviour instructions (units, "
-    "brevity, language, tone), acknowledge and answer directly WITHOUT calling tools.\n\n"
+    "brevity, language, tone), acknowledge directly WITHOUT tools.\n\n"
     "UNKNOWN NAMED ENTITIES: For a specific named thing (film, book, song, game, "
-    "product, person, place) call webSearch silently in the same turn. Do not "
-    "announce or offer to search. Never invent cast, plot, year, authors or specs "
-    "from prior knowledge.\n\n"
-    "After a tool result: use the facts it contains to answer the original "
-    "question. Tool results are YOUR data, not a new user message. "
-    "If a fact you need is missing, call another tool instead of guessing.\n\n"
+    "product, person, place), call webSearch silently. Never invent facts from "
+    "prior knowledge.\n\n"
+    "After a tool result: use its facts to answer the original question. "
+    "Tool results are YOUR data, not a new user message. "
+    "If a fact is missing, call another tool instead of guessing.\n\n"
     + _AUTO_DERIVED_ARGUMENT_GUIDANCE
     + TOOL_ARGUMENT_GUIDANCE
 )
