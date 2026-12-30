@@ -52,66 +52,9 @@ def _normalise(text: str) -> str:
     return value
 
 
-def _is_smalltalk_phrase(phrase: str) -> bool:
-    if not phrase:
-        return False
-    if phrase in _GREETINGS or phrase in _SMALLTALK:
-        return True
-    for greeting in _GREETINGS:
-        prefix = greeting + " "
-        if phrase.startswith(prefix):
-            rest = phrase[len(prefix):].strip()
-            if rest in _SMALLTALK or rest in _GREETINGS:
-                return True
-    return False
-
-
-_GREETING_LINES = {
-    "guten morgen": "Guten Morgen! Schön, dich zu sehen.",
-    "guten tag": "Guten Tag! Schön, dich zu sehen.",
-    "guten abend": "Guten Abend! Schön, dich zu sehen.",
-    "guten nacht": "Guten Nacht! Schöne Nacht.",
-    "hallo": "Hallo! Schön, dich zu hören. Wie kann ich dir helfen?",
-    "hi": "Hallo! Schön, dich zu hören. Wie kann ich dir helfen?",
-    "hey": "Hallo! Schön, dich zu hören. Wie kann ich dir helfen?",
-    "yo": "Hallo! Schön, dich zu hören. Wie kann ich dir helfen?",
-    "howdy": "Hallo! Schön, dich zu hören. Wie kann ich dir helfen?",
-    "moin": "Moin!",
-    "servus": "Servus!",
-    "gruess dich": "Grüß dich!",
-    "good morning": "Guten Morgen!",
-    "good afternoon": "Guten Tag!",
-    "good evening": "Guten Abend!",
-    "good night": "Guten Nacht!",
-}
-
-_HOW_ARE_YOU = frozenset({
-    "wie geht es dir", "wie geht dir", "wie gehts dir", "wie gehts",
-    "wie geht's dir", "wie geht's", "wie gehst du", "wie laeuft's", "wie laeuft es",
-    "wie geht es ihnen", "how are you", "how do you do",
-    "how is it going", "how are things",
-})
-
-_PLEASANT = frozenset({
-    "schoen dich zu hoeren", "freut mich", "mir auch", "ganz gleichzeitig",
-})
-
 _THANKS = frozenset({
     "danke", "danke schoen", "vielen dank", "danke viel", "merci",
     "thanks", "thank you", "thank you very much",
-})
-
-_ACTIVITY = frozenset({
-    "was machst du gerade", "was tust du gerade", "was machst du",
-    "what are you doing", "what do you do",
-})
-
-_IDENTITY = frozenset({
-    "wer bist du", "who are you", "wie heisst du", "what is your name",
-})
-
-_CAPABILITY = frozenset({
-    "was kannst du", "what can you do",
 })
 
 _GOODBYE = frozenset({
@@ -119,8 +62,32 @@ _GOODBYE = frozenset({
     "auf wiedersehen", "good night",
 })
 
+_ACTIVITY = frozenset({
+    "was machst du",
+    "what are you doing", "what do you do",
+})
+
+_PLEASANT = frozenset({
+    "schoen dich zu hoeren", "freut mich", "mir auch", "ganz gleichzeitig",
+})
+
+# Health questions get a short, natural, informal answer without an LLM
+# round trip; the 1.2B model otherwise drifts into formal or odd phrasing.
+_HEALTH_QUESTIONS = frozenset({
+    "wie geht es dir", "wie geht dir", "wie gehts dir", "wie gehts",
+    "wie geht's dir", "wie geht's", "wie gehst du", "wie laeuft's", "wie laeuft es",
+    "wie geht es ihnen", "how are you", "how do you do",
+    "how is it going", "how are things",
+})
+
 
 def _core_reply(phrase: str, assistant_name: str) -> str | None:
+    if phrase in _ACTIVITY:
+        return "Bereit zu helfen."
+    if phrase in _PLEASANT:
+        return "Schön, dich zu hören."
+    if phrase in _HEALTH_QUESTIONS:
+        return "Mir geht es gut, danke. Und dir?"
     if phrase in _THANKS:
         return "Gerne! Wenn du noch etwas brauchst, sag einfach Bescheid."
     if phrase in _GOODBYE:
@@ -128,12 +95,36 @@ def _core_reply(phrase: str, assistant_name: str) -> str | None:
     return None
 
 
-def smalltalk_reply(text: str, assistant_name: str = "Jarvis") -> str | None:
-    """Return a deterministic reply for closings and thanks, else None.
+_GREETING_REPLIES = (
+    "Hallo! Wie geht es dir?",
+    "Hallo! Schön, dich zu sehen.",
+    "Hallo, was geht?",
+    "Guten Tag! Wie geht es dir?",
+)
 
-    Phase 62.1: greetings are no longer answered here — they go to Qwen for a
-    natural, varied answer. Only closings and acknowledgements stay canned so
-    the user gets an immediate short reply without an LLM call.
+
+def greeting_reply(text: str) -> str | None:
+    """Return a short natural reply for a bare greeting, else None.
+
+    Only the entire utterance must be a greeting; a greeting followed by a
+    request falls through to the model. The reply is deterministic so the
+    small model cannot turn a greeting into a generic help offer.
+    """
+    phrase = _normalise(text)
+    if not phrase or phrase not in _GREETINGS:
+        return None
+    if phrase in _GOODBYE or phrase in _THANKS:
+        return None
+    index = sum(ord(ch) for ch in phrase) % len(_GREETING_REPLIES)
+    return _GREETING_REPLIES[index]
+
+
+def smalltalk_reply(text: str, assistant_name: str = "Jarvis") -> str | None:
+    """Return a deterministic reply for health questions, activity/pleasant
+    acknowledgments, closings and thanks.
+
+    Bare greetings use greeting_reply; greetings with a request fall through
+    to the model.
     """
     phrase = _normalise(text)
     if not phrase:
@@ -151,12 +142,13 @@ def smalltalk_reply(text: str, assistant_name: str = "Jarvis") -> str | None:
 
 
 def is_smalltalk(text: str) -> bool:
-    """Return True only for deterministic closings and thanks.
+    """Return True only for deterministic small-talk replies.
 
-    Phase 62.1: greetings ("hallo", "hi", "guten morgen", ...) must reach
-    Qwen for a natural, varied answer — no canned greeting lines. Only
-    closings and acknowledgements remain deterministic so the user gets an
-    immediate "Auf Wiedersehen" without burning an LLM call.
+    Bare greetings are handled by greeting_reply; greetings with a request and
+    conversational questions are not small talk and reach the model. Health
+    questions, activity/pleasant acknowledgments, closings and thanks are
+    handled immediately so the user gets a short, consistent reply without
+    burning an LLM call.
     """
     phrase = _normalise(text)
     if not phrase:
@@ -167,4 +159,5 @@ def is_smalltalk(text: str) -> bool:
         middle = len(words) // 2
         if words[:middle] == words[middle:]:
             phrase = " ".join(words[:middle])
-    return phrase in _SMALLTALK
+    return (phrase in _SMALLTALK or phrase in _HEALTH_QUESTIONS
+            or phrase in _ACTIVITY or phrase in _PLEASANT)

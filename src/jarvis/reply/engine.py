@@ -217,7 +217,7 @@ from .enrichment import (
 )
 from .prompt_dump import dump_reply_turn, is_enabled as _prompt_dump_enabled, new_session_id
 from .prompts import ModelSize, detect_model_size, get_system_prompts
-from .smalltalk import is_smalltalk, smalltalk_reply
+from .smalltalk import greeting_reply, is_smalltalk, smalltalk_reply
 from .tool_hints import suggest_tool, suggest_web_search
 from .tool_hints import suggest_tool
 from .compound_query import split_compound_query, resolve_uncovered_request
@@ -1947,6 +1947,10 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                 if _canned:
                     _log_routing("smalltalk")
                     return _canned
+            _bare_greeting = greeting_reply(redacted)
+            if _bare_greeting is not None:
+                _log_routing("greeting")
+                return _bare_greeting
             if is_incomplete_input(redacted):
                 _log_routing("incomplete", "clarification")
                 debug_log("fallback: clarification for incomplete input", "fallback")
@@ -2138,7 +2142,11 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
         action_plan = ["Reply to the user."]
         _plan_precomputed = True
         _reply_only_no_tools = True
-        debug_log("simple greeting detected: skipping tool router, planner and router cache", "planning")
+        _canned_smalltalk = greeting_reply(redacted)
+        if _canned_smalltalk is not None:
+            debug_log("deterministic bare-greeting reply", "planning")
+        else:
+            debug_log("simple greeting detected: skipping tool router, planner and router cache", "planning")
     elif isinstance(_cached_routed, list):
         routed_tools = [name for name in _cached_routed if name in _full_catalog_names]
         debug_log("tool router served from hot-window cache", "planning")
@@ -3764,7 +3772,7 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                     # sentence instead of being cut off mid-answer; keep temp
                     # moderate for variety but not so high that wording gets
                     # sloppy.
-                    _chat_extra.setdefault("temperature", 0.4)
+                    _chat_extra.setdefault("temperature", 0.3)
                     _chat_extra.setdefault("max_tokens", 512)
                 elif use_text_tools:
                     _chat_extra.setdefault("temperature", 0.3)

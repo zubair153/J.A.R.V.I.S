@@ -98,7 +98,7 @@ def _run(text, *, allow_chat=False, tool_reply="Disk: 10,0% frei."):
 ])
 def test_smalltalk_bypasses_memory_tools_planner_and_llm(text, expected):
     reply, calls = _run(text)
-    assert expected in reply
+    assert expected.lower() in reply.lower()
     assert calls == []
 
 
@@ -183,7 +183,10 @@ def test_knowledge_question_uses_chat_without_tools_or_planner():
     assert len(calls) == 1
     assert calls[0][0] == "chat"
     assert calls[0][1] is None
-    assert calls[0][2] is None
+    # Reply-only turns carry the intentional output defaults; the
+    # contract here is that no tools or planner are involved.
+    assert calls[0][2] is not None
+    assert calls[0][2].get("max_tokens") == 512
 
 
 def test_unrecognized_input_gets_clarification_without_web_search():
@@ -236,7 +239,7 @@ def test_routing_diagnostic_does_not_log_user_text(capsys, monkeypatch):
     monkeypatch.setenv("JARVIS_VOICE_DEBUG", "1")
     reply, calls = _run("wie gehts dir")
     assert calls == []
-    assert "mir geht es gut" in reply
+    assert "mir geht es gut" in reply.lower()
     err = capsys.readouterr().err
     assert "intent=smalltalk" in err
     assert "memory=no" in err and "planner=no" in err
