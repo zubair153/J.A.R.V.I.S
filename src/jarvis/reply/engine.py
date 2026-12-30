@@ -1709,6 +1709,9 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                     speech_context: Optional["SpeechContext"] = None,
                     *, cancel_event=None, spoken_output: bool = False,
                     performance: Optional[Any] = None) -> Optional[str]:
+    import uuid as _uuid
+    turn_id = _uuid.uuid4().hex[:12]
+    debug_log(f"turn {turn_id} started: query={text[:80]!r}", "planning")
     """
     Generate a reply and return its final text.
 

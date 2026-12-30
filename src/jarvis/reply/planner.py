@@ -520,7 +520,7 @@ def plan_query(
     effective_timeout = float(
         timeout_sec
         if timeout_sec is not None
-        else getattr(cfg, "planner_timeout_sec", 3.0)
+        else getattr(cfg, "planner_timeout_sec", 30.0)
     )
 
     if tools:
@@ -1043,7 +1043,7 @@ def resolve_next_tool_call(
     effective_timeout = float(
         timeout_sec
         if timeout_sec is not None
-        else getattr(cfg, "planner_timeout_sec", 3.0)
+        else getattr(cfg, "planner_timeout_sec", 30.0)
     )
 
     referenced_names = set(tool_names_in_plan([next_step_text], allowed_names))

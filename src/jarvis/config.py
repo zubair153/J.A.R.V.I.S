@@ -770,7 +770,7 @@ def get_default_config() -> Dict[str, Any]:
         "tool_search_max_calls": 3,
         # Planning and step resolution both use the chat model.
         "planner_enabled": True,
-        "planner_timeout_sec": 3.0,
+        "planner_timeout_sec": 30.0,
         # Phase 68: general intent resolver. Disabled by default; deterministic
         # routing and the existing planner remain the default behaviour.
         "intent_resolver_enabled": False,
@@ -1083,7 +1083,7 @@ def load_settings() -> Settings:
         tool_selection_strategy = "keyword"
     planner_enabled = bool(merged.get("planner_enabled", True))
     try:
-        planner_timeout_sec = float(merged.get("planner_timeout_sec", 3.0))
+        planner_timeout_sec = float(merged.get("planner_timeout_sec", 30.0))
     except (TypeError, ValueError):
         planner_timeout_sec = 3.0
     intent_resolver_enabled = bool(merged.get("intent_resolver_enabled", False))
