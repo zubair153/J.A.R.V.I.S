@@ -51,15 +51,19 @@ class PromptComponents:
     tool_guidance: str
     tool_constraints: Optional[str] = None  # Only for small models
 
-    def to_list(self) -> list[str]:
-        """Convert to list of non-empty prompt strings."""
-        components = [
-            self.asr_note,
-            self.inference_guidance,
-            self.tool_incentives,
-            self.voice_style,
-            self.tool_guidance,
-        ]
-        if self.tool_constraints:
-            components.append(self.tool_constraints)
+    def to_list(self, include_tool_guidance: bool = True) -> list[str]:
+        """Convert to list of non-empty prompt strings.
+
+        Tool-specific blocks are omitted for pure reply turns. Safety,
+        persona and voice guidance remain; the caller passes False when the
+        router selected no tools and no tool execution is expected.
+        """
+        components = [self.asr_note, self.inference_guidance]
+        if include_tool_guidance:
+            components.append(self.tool_incentives)
+        components.append(self.voice_style)
+        if include_tool_guidance:
+            components.append(self.tool_guidance)
+            if self.tool_constraints:
+                components.append(self.tool_constraints)
         return [c for c in components if c]

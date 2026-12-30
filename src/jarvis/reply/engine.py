@@ -147,13 +147,16 @@ def _ensure_context_budget(messages: list, user_msg_index: int) -> bool:
 
 
 def chat_with_messages(cfg, messages, *, timeout_sec=30.0, extra_options=None,
-                       tools=None, thinking=False):
+                       tools=None, thinking=False, stream_callback=None):
     """Local indirection: route the engine's chat call through the active
     backend (Ollama or OpenAI-compatible, per ``cfg.llm_provider``) so the
     runtime swap is transparent to the rest of the engine.
 
     Kept as a module-level function so tests can patch this single symbol
     to capture every chat call rather than reaching into the backend ABC.
+    ``stream_callback`` optionally receives each content delta from a true
+    streaming backend; when omitted (or unsupported) the non-streaming
+    ``chat`` path is used.
     """
     from jarvis.lm_studio import ensure_lm_studio_server
     try:
@@ -176,13 +179,23 @@ def chat_with_messages(cfg, messages, *, timeout_sec=30.0, extra_options=None,
         )
     backend = get_llm_backend(cfg)
     try:
-        response = backend.chat(
-            cfg.llm_chat_model, messages,
-            timeout_sec=timeout_sec,
-            extra_options=extra_options,
-            tools=tools,
-            thinking=thinking,
-        )
+        if stream_callback is not None and hasattr(backend, "chat_stream"):
+            response = backend.chat_stream(
+                cfg.llm_chat_model, messages,
+                timeout_sec=timeout_sec,
+                extra_options=extra_options,
+                tools=tools,
+                thinking=thinking,
+                on_token=stream_callback,
+            )
+        else:
+            response = backend.chat(
+                cfg.llm_chat_model, messages,
+                timeout_sec=timeout_sec,
+                extra_options=extra_options,
+                tools=tools,
+                thinking=thinking,
+            )
     except Exception as exc:
         last_error = getattr(backend, "last_error", None)
         if last_error is not None:
@@ -1703,12 +1716,27 @@ def _intent_resolver_decision(
     return None, "none"
 
 
+def _should_stream_reply_turn(*, reply_only_no_tools: bool, tools, on_token, cfg) -> bool:
+    """Stream only final, tool-free reply turns on a streaming backend.
+
+    Tool/planner turns keep the non-streaming path so tool calls are always
+    validated and executed as a complete response.
+    """
+    return bool(
+        reply_only_no_tools
+        and not tools
+        and on_token is not None
+        and getattr(cfg, "llm_provider", "") == "openai_compatible"
+    )
+
+
 def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                     text: str, dialogue_memory: "DialogueMemory",
                     language: Optional[str] = None,
                     speech_context: Optional["SpeechContext"] = None,
                     *, cancel_event=None, spoken_output: bool = False,
-                    performance: Optional[Any] = None) -> Optional[str]:
+                    performance: Optional[Any] = None,
+                    on_token=None) -> Optional[str]:
     import uuid as _uuid
     turn_id = _uuid.uuid4().hex[:12]
     debug_log(f"turn {turn_id} started: query={text[:80]!r}", "planning")
@@ -1850,11 +1878,22 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
         # captured just before the request. Keep the log line compact.
         _prompt_chars = locals().get("_prompt_chars", None)
         _ttft = locals().get("_llm_ttft", None)
+        _first_sentence = locals().get("_llm_first_sentence", None)
+        _llm_partial = bool(getattr(locals().get("performance"), "llm_partial", False))
         _extra = ""
         if _prompt_chars is not None:
             _extra += f" prompt_chars={_prompt_chars}"
         if _ttft is not None:
             _extra += f" ttft={_ttft:.2f}s"
+        if _first_sentence is not None:
+            _extra += f" first_sentence={_first_sentence:.2f}s"
+        if isinstance(usage, dict):
+            _extra += (
+                f" prompt_tokens={usage.get('prompt_tokens')} "
+                f"completion_tokens={usage.get('completion_tokens')}"
+            )
+        if _llm_partial:
+            _extra += " partial=true"
         debug_log(
             f"LLM response: model={model} chars={len(content)} "
             f"tool_calls={len(tool_calls)} finish={finish!r} tokens={tokens} "
@@ -2908,10 +2947,10 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                           + (_NON_COMPLETION_HINT if use_text_tools else "")
                           + ("\n" + _resource_context if _resource_context else ""))
 
-    def _build_initial_system_message() -> str:
+    def _build_initial_system_message(include_tool_guidance: bool = True) -> str:
         guidance = [_persona_prompt.strip()]
         # Add model-size-appropriate prompt components
-        guidance.extend(prompts.to_list())
+        guidance.extend(prompts.to_list(include_tool_guidance=include_tool_guidance))
         if skill_session is not None:
             guidance.append(
                 'Optional local skills: use relevant skill instructions to help with this request. '
@@ -3777,11 +3816,24 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                 elif use_text_tools:
                     _chat_extra.setdefault("temperature", 0.3)
                     _chat_extra.setdefault("max_tokens", 256)
+                if _reply_only_no_tools and not _dump_tools_schema:
+                    # Drop tool-only guidance for this turn. The model has no
+                    # tool schemas/protocol to satisfy, and the small-model
+                    # tool blocks are the largest part of the prompt.
+                    messages[0] = {
+                        "role": "system",
+                        "content": _build_initial_system_message(
+                            include_tool_guidance=False,
+                        ),
+                    }
+                    _update_system_message_with_context(messages)
+                _prompt_started = time.monotonic()
                 _request_messages = _model_messages(
                     messages, text_protocol=use_text_tools, mcp_tools=mcp_tools,
                 )
-                _llm_started = time.monotonic()
                 _prompt_chars = sum(len(str(m.get('content', ''))) for m in _request_messages)
+                prompt_build_ms = (time.monotonic() - _prompt_started) * 1000.0
+                _llm_started = time.monotonic()
                 _llm_ttft = None
                 debug_log(
                     f"LLM request: model={_chat_model} tools={len(_dump_tools_schema or [])} "
@@ -3790,9 +3842,29 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                     f"timeout={float(getattr(cfg, 'llm_chat_timeout_sec', 45.0))}s",
                     "llm",
                 )
-                llm_resp = performance.measure(
-                    "llm_generation",
-                    chat_with_messages,
+                _llm_first_sentence = None
+                _stream_state = {
+                    "tokens": 0, "text": "", "ttft": None, "first_sentence": None,
+                }
+                _use_stream = _should_stream_reply_turn(
+                    reply_only_no_tools=_reply_only_no_tools,
+                    tools=_dump_tools_schema,
+                    on_token=on_token,
+                    cfg=cfg,
+                )
+
+                def _stream_token(chunk: str) -> None:
+                    _stream_state["tokens"] += 1
+                    _stream_state["text"] += chunk
+                    if _stream_state["ttft"] is None:
+                        _stream_state["ttft"] = time.monotonic() - _llm_started
+                    if _stream_state["first_sentence"] is None:
+                        if re.search(r"[.!?](?:\s|$)", _stream_state["text"], re.IGNORECASE):
+                            _stream_state["first_sentence"] = time.monotonic() - _llm_started
+                    if on_token is not None:
+                        on_token(chunk)
+
+                _chat_kwargs = dict(
                     cfg=cfg,
                     messages=_request_messages,
                     timeout_sec=float(getattr(cfg, 'llm_chat_timeout_sec', 45.0)),
@@ -3800,10 +3872,83 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                     tools=_dump_tools_schema,
                     thinking=getattr(cfg, 'llm_thinking_enabled', False),
                 )
+
+                def _run_stream_with_fallback():
+                    try:
+                        response = chat_with_messages(
+                            **_chat_kwargs, stream_callback=_stream_token,
+                        )
+                    except Exception:
+                        if _stream_state["tokens"] == 0:
+                            debug_log(
+                                "LLM stream failed before output; retrying non-streaming",
+                                "llm",
+                            )
+                            return chat_with_messages(**_chat_kwargs), "completed"
+                        debug_log(
+                            "LLM stream failed after partial output; keeping partial text",
+                            "llm",
+                        )
+                        return {
+                            "message": {"role": "assistant",
+                                        "content": _stream_state["text"]},
+                        }, "partial"
+                    if response is None:
+                        if _stream_state["tokens"] == 0:
+                            debug_log(
+                                "LLM stream returned no output; retrying non-streaming",
+                                "llm",
+                            )
+                            return chat_with_messages(**_chat_kwargs), "completed"
+                        debug_log(
+                            "LLM stream returned no complete response; keeping partial text",
+                            "llm",
+                        )
+                        return {
+                            "message": {"role": "assistant",
+                                        "content": _stream_state["text"]},
+                        }, "partial"
+                    return response, "completed"
+
+                if _use_stream:
+                    llm_resp, generation_status = _run_stream_with_fallback()
+                    if generation_status == "partial":
+                        performance.llm_partial = True
+                    _llm_ttft = _stream_state["ttft"]
+                    _llm_first_sentence = _stream_state["first_sentence"]
+                    performance.add_phase(
+                        "llm_generation",
+                        (time.monotonic() - _llm_started) * 1000.0,
+                        status=generation_status,
+                    )
+                else:
+                    llm_resp = performance.measure(
+                        "llm_generation",
+                        chat_with_messages,
+                        **_chat_kwargs,
+                    )
+                    _llm_ttft = None
+                    _llm_first_sentence = None
                 _elapsed = time.monotonic() - _llm_started
                 _log_llm_response(
                     llm_resp, _llm_started, _chat_model, len(_dump_tools_schema or []),
                 )
+                _usage = llm_resp.get("usage") if isinstance(llm_resp, dict) else None
+                _mark_timing = getattr(performance, "mark_timing", None)
+                if callable(_mark_timing):
+                    _mark_timing(
+                        "llm",
+                        _elapsed * 1000.0,
+                        ttft=_llm_ttft,
+                        first_sentence=_llm_first_sentence,
+                        prompt_build_ms=prompt_build_ms,
+                        prompt_chars=_prompt_chars,
+                        prompt_tokens=(_usage or {}).get("prompt_tokens")
+                        if isinstance(_usage, dict) else None,
+                        completion_tokens=(_usage or {}).get("completion_tokens")
+                        if isinstance(_usage, dict) else None,
+                        partial=bool(getattr(performance, "llm_partial", False)),
+                    )
             if _generated_this_turn:
                 dump_reply_turn(
                     session_id=_dump_session_id, turn=turn, query=text, model=_chat_model,
@@ -4619,7 +4764,8 @@ def run_reply_engine(db: "Database", cfg, tts: Optional[Any],
                     *, cancel_event=None, spoken_output: bool = False,
                     on_speech_started: Optional[Callable[[], None]] = None,
                     on_speech_finished: Optional[Callable[[str], None]] = None,
-                    performance: Optional[Any] = None) -> Optional[str]:
+                    performance: Optional[Any] = None,
+                    on_token=None) -> Optional[str]:
     """Generate a reply, print it and speak it through the central pipeline.
 
     Generation lives in ``_run_reply_engine_impl``. Every return path from
@@ -4655,6 +4801,7 @@ def run_reply_engine(db: "Database", cfg, tts: Optional[Any],
             cancel_event=cancel_event,
             spoken_output=spoken_output,
             performance=performance,
+            on_token=on_token,
         )
     except LLMServerError as exc:
         # A transport/HTTP/protocol failure is an outage, not an empty or
@@ -4715,6 +4862,29 @@ def run_reply_engine(db: "Database", cfg, tts: Optional[Any],
         if outcome != "completed":
             debug_log(f"Speech outcome: {outcome}", "tts")
     performance.speech_outcome = outcome
+
+    def _component_ms(name: str) -> int:
+        getter = getattr(performance, "component_ms", None)
+        return int(getter(name)) if callable(getter) else 0
+
+    _timing = getattr(performance, "timing", None) or {}
+    _llm_timing = _timing.get("llm", {}) if isinstance(_timing, dict) else {}
+    debug_log(
+        f"[TURN {getattr(performance, 'request_id', '?')}] "
+        f"intent={_component_ms('routing')}ms "
+        f"memory={_component_ms('memory')}ms "
+        f"planner={_component_ms('planner')}ms "
+        f"prompt_build={_llm_timing.get('prompt_build_ms')}ms "
+        f"ttft={_llm_timing.get('ttft')}s "
+        f"first_sentence={_llm_timing.get('first_sentence')}s "
+        f"generation={_llm_timing.get('ms')}ms "
+        f"total={performance.total_request_ms}ms "
+        f"prompt_chars={_llm_timing.get('prompt_chars')} "
+        f"prompt_tokens={_llm_timing.get('prompt_tokens')} "
+        f"completion_tokens={_llm_timing.get('completion_tokens')} "
+        f"partial={bool(_llm_timing.get('partial'))}",
+        "performance",
+    )
 
     if owns_performance:
         if llm_error:

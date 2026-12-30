@@ -170,6 +170,42 @@ class LLMBackend(ABC):
         model rejects the ``tools`` parameter so the caller can fall
         back to text-based tool calling without losing the turn."""
 
+    def chat_stream(
+        self,
+        chat_model: str,
+        messages: List[Dict[str, Any]],
+        *,
+        timeout_sec: float = 30.0,
+        extra_options: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        thinking: bool = False,
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Stream a chat completion, invoking ``on_token`` per content delta.
+
+        Default implementation is a non-streaming fallback: it calls
+        :meth:`chat` and delivers the complete text in one callback. Backends
+        with a true streaming implementation override this method. Returning
+        ``None`` means no usable response; callers should fall back or surface
+        the backend's ``last_error``.
+        """
+        response = self.chat(
+            chat_model,
+            messages,
+            timeout_sec=timeout_sec,
+            extra_options=extra_options,
+            tools=tools,
+            thinking=thinking,
+        )
+        if response is None:
+            return None
+        if on_token is not None:
+            message = response.get("message")
+            content = message.get("content") if isinstance(message, dict) else None
+            if isinstance(content, str) and content:
+                on_token(content)
+        return response
+
     @abstractmethod
     def embed(
         self,

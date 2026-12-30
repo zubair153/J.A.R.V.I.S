@@ -198,6 +198,7 @@ class ChatSignals(QObject):
     """
 
     started = pyqtSignal(str)
+    token = pyqtSignal(str)
     completed = pyqtSignal(object)  # Optional[str]
     busy = pyqtSignal()
 
@@ -430,8 +431,14 @@ class ChatWindow(QMainWindow):
         # Signal bridge: daemon worker -> Qt main thread.
         self.signals = ChatSignals()
         self.signals.started.connect(self._on_start)
+        self.signals.token.connect(self._on_token)
         self.signals.completed.connect(self._on_complete)
         self.signals.busy.connect(self._on_busy)
+        self._streaming_bubble = None
+        self._streaming_row = None
+        self._streaming_message = None
+        self._streaming_text = ""
+        self._streaming_active = False
 
         # --- Layout -----------------------------------------------------
         central = PhoneShell()
@@ -609,6 +616,7 @@ class ChatWindow(QMainWindow):
         self.input_widget.setPlainText("")
 
         self._query_cancelled = False
+        self._clear_streaming_assistant()
         self._set_thinking(True)
 
         if self._submit_fn is not None:
@@ -622,6 +630,7 @@ class ChatWindow(QMainWindow):
             daemon.submit_text_query(
                 text,
                 on_start=self.signals.started.emit,
+                on_token=self.signals.token.emit,
                 on_complete=self.signals.completed.emit,
                 on_busy=self.signals.busy.emit,
             )
@@ -677,6 +686,7 @@ class ChatWindow(QMainWindow):
                     f"chat rewind rejected for user message {user_index}", "chat"
                 )
                 return
+        self._clear_streaming_assistant()
         self._messages = messages[:keep_until]
         self._render_transcript(self._messages)
 
@@ -692,6 +702,7 @@ class ChatWindow(QMainWindow):
             daemon.submit_text_query(
                 text,
                 on_start=self.signals.started.emit,
+                on_token=self.signals.token.emit,
                 on_complete=self.signals.completed.emit,
                 on_busy=self.signals.busy.emit,
             )
@@ -724,19 +735,80 @@ class ChatWindow(QMainWindow):
 
     # --- Daemon callback slots (run on the main thread via signals) -----
 
+    def _begin_streaming_assistant(self) -> None:
+        if self._streaming_bubble is not None:
+            return
+        message = {
+            "kind": "assistant",
+            "text": "",
+            "time": datetime.now().strftime("%H:%M"),
+        }
+        self._messages.append(message)
+        row = self._make_message_row(message)
+        self._transcript_layout.insertWidget(
+            self._transcript_layout.count() - 1, row
+        )
+        self._streaming_message = message
+        self._streaming_row = row
+        self._streaming_text = ""
+        self._streaming_bubble = row.findChild(QLabel, "bubble")
+        self._scroll_to_bottom()
+
+    def _on_token(self, token: str) -> None:
+        if not token or not self._streaming_active:
+            return
+        if self._streaming_bubble is None:
+            self._begin_streaming_assistant()
+        self._streaming_text += token
+        if self._streaming_message is not None:
+            self._streaming_message["text"] = self._streaming_text
+        if self._streaming_bubble is not None:
+            self._streaming_bubble.setText(self._streaming_text)
+        self._scroll_to_bottom()
+
+    def _clear_streaming_assistant(self) -> None:
+        row = self._streaming_row
+        message = self._streaming_message
+        self._streaming_bubble = None
+        self._streaming_row = None
+        self._streaming_message = None
+        self._streaming_text = ""
+        if row is not None:
+            self._transcript_layout.removeWidget(row)
+            row.deleteLater()
+        if message is not None and message in self._messages:
+            self._messages.remove(message)
+
     def _on_start(self, _query: str) -> None:
-        # The user message is already echoed in _send. We keep the thinking
-        # indicator on; nothing extra to render for the start event in the MVP.
+        # A new turn starts clean; any leftover streamed row is dropped.
+        self._clear_streaming_assistant()
+        self._streaming_active = True
         self._set_thinking(True)
 
     def _on_complete(self, reply: Optional[str]) -> None:
+        self._streaming_active = False
         self._set_thinking(False)
         if self._query_cancelled:
             debug_log("chat reply dropped: the query was cancelled", "chat")
             self._query_cancelled = False
+            self._clear_streaming_assistant()
             return
-        if reply:
-            self._append_assistant(reply)
+        if self._streaming_bubble is not None:
+            # Finalize the streamed row with the authoritative reply. The
+            # streamed chunks already showed the answer; do not append a
+            # duplicate message.
+            if self._streaming_message is not None:
+                self._streaming_message["text"] = reply or self._streaming_text
+            if self._streaming_bubble is not None:
+                self._streaming_bubble.setText(reply or self._streaming_text)
+            self._streaming_bubble = None
+            self._streaming_row = None
+            self._streaming_message = None
+            self._streaming_text = ""
+            return
+        if reply is None:
+            return
+        self._append_assistant(reply)
 
     def _on_busy(self) -> None:
         self._set_thinking(False)
@@ -766,6 +838,8 @@ class ChatWindow(QMainWindow):
         data = payload.get("data")
         if kind == "start":
             self.signals.started.emit(str(data) if data is not None else "")
+        elif kind == "token":
+            self.signals.token.emit(str(data) if data is not None else "")
         elif kind == "complete":
             self.signals.completed.emit(data)
         elif kind == "busy":

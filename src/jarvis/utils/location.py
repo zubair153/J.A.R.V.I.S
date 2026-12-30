@@ -412,6 +412,12 @@ def get_location_info(
     if not GEOIP2_AVAILABLE:
         return {"error": "geoip2 library not available"}
 
+    # Do not spend time on UPnP/external-IP discovery when the city database
+    # is absent: the lookup cannot succeed and the network probe can block
+    # for about a second per turn.
+    if not is_location_available():
+        return {"error": "GeoLite2 database not available"}
+
     # Get IP address to lookup (prioritize parameter, then config, then auto-detect)
     if ip_address is None:
         if config_ip:

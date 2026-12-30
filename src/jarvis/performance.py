@@ -96,6 +96,7 @@ class PerformanceRecord:
         self.status = "running"
         self.speech_outcome: Optional[str] = None
         self.error_type: Optional[str] = None
+        self.llm_partial = False
         self.characters = 0
         self.words = 0
         self._components: dict[str, dict[str, Any]] = {
@@ -105,6 +106,7 @@ class PerformanceRecord:
         self._events: list[dict[str, Any]] = []
         self._active: dict[str, float] = {}
         self._finished = False
+        self.timing: dict[str, Any] = {}
 
     # ── phase collection ────────────────────────────────────────────────
     def _component(self, name: str) -> dict[str, Any]:
@@ -214,6 +216,20 @@ class PerformanceRecord:
             if self._visible_at is None:
                 self._visible_at = self._text_ready_at or time.perf_counter()
 
+    def mark_timing(self, name: str, value_ms: Optional[float] = None,
+                    **fields: Any) -> None:
+        """Record an extra timing sample (TTFT, first sentence, prompt build).
+
+        These values are merged into the performance record's ``timing`` map
+        and exposed with the final request payload. They do not alter the
+        component totals.
+        """
+        with self._lock:
+            entry = self.timing.setdefault(name, {})
+            if value_ms is not None:
+                entry["ms"] = _round_ms(value_ms)
+            entry.update(fields)
+
     def mark_playback_start(self) -> None:
         with self._lock:
             if self._playback_start_at is None:
@@ -312,6 +328,7 @@ class PerformanceRecord:
             "status": self.status,
             "speech_outcome": self.speech_outcome,
             "error_type": self.error_type,
+            "llm_partial": self.llm_partial,
             "started_at": self._started_iso,
             "finished_at": _now_iso() if self._finished_at is not None else None,
             "characters": self.characters,
@@ -324,6 +341,7 @@ class PerformanceRecord:
             "total_request_ms": self.total_request_ms,
             "first_visible_ms": self.first_visible_ms,
             "events": list(self._events),
+            "timing": dict(self.timing),
         }
 
     def to_dict(self) -> dict[str, Any]:

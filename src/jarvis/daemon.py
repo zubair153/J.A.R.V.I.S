@@ -568,6 +568,9 @@ def submit_text_query(
                         _default_speech_finished, "IDLE"
                     )
 
+            def _token_handler(chunk: str) -> None:
+                _notify_chat("token", chunk, callbacks=callbacks, use_ipc=use_ipc)
+
             reply = run_reply_engine(
                 db=db,
                 cfg=cfg,
@@ -581,6 +584,7 @@ def submit_text_query(
                 on_speech_started=speech_started,
                 on_speech_finished=speech_finished,
                 performance=record,
+                on_token=_token_handler,
             )
             if reply:
                 print(f"[TTS] response received ({len(reply)} chars)", flush=True)
@@ -607,7 +611,12 @@ def submit_text_query(
                     "  " + line for line in scrub_secrets(reply).splitlines()
                 )
                 print(f"\n🤖 Jarvis\n{logged_reply}\n", flush=True)
-            _finish(status)
+            if getattr(record, "llm_partial", False):
+                if status == "completed":
+                    status = "partial"
+                if error_type is None:
+                    error_type = "stream_partial"
+            _finish(status, error_type)
             _notify_chat("complete", reply, callbacks=callbacks, use_ipc=use_ipc)
         except Exception as exc:
             status = "failed"

@@ -728,6 +728,418 @@ class OpenAICompatibleBackend(LLMBackend):
             return None
         return None
 
+    def _build_stream_payload(
+        self,
+        chat_model: str,
+        messages: List[Dict[str, Any]],
+        extra_options: Optional[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]],
+        thinking: bool,
+    ) -> Dict[str, Any]:
+        """Build the streaming request payload using the same wire rules as chat()."""
+        sanitised = strip_nonstandard_message_fields(messages)
+        sanitised = self._encode_tool_call_arguments(sanitised)
+        extra = dict(extra_options) if isinstance(extra_options, dict) else {}
+        if _capability_unsupported(
+            self._base_url, chat_model, _STRUCTURED_OUTPUT_UNSUPPORTED
+        ):
+            extra.pop("response_schema", None)
+            extra.pop("response_format", None)
+        if _capability_unsupported(
+            self._base_url, chat_model, _NATIVE_TOOLS_UNSUPPORTED
+        ):
+            tools = None
+
+        payload: Dict[str, Any] = {
+            "model": chat_model,
+            "messages": sanitised,
+            "stream": True,
+            # Ask servers that support it for usage in the final SSE chunk.
+            "stream_options": {"include_usage": True},
+        }
+        if extra:
+            for key, value in extra.items():
+                if key == 'response_schema':
+                    if value is not None:
+                        payload['response_format'] = {'type': 'json_schema', 'json_schema': {
+                            'name': 'jarvis_reply', 'strict': False, 'schema': value,
+                        }}
+                    continue
+                elif key in {"keep_alive", "num_ctx", "num_predict", "think",
+                             "tool_choice"}:
+                    continue
+                elif key == "options" and isinstance(value, dict):
+                    for inner_key, inner_value in value.items():
+                        if inner_key in {"num_ctx", "num_predict", "tool_choice"}:
+                            continue
+                        if inner_key in _OPENAI_SAFE_OPTIONS or inner_key == "response_format":
+                            payload[inner_key] = inner_value
+                elif key in _OPENAI_SAFE_OPTIONS or key == "response_format":
+                    payload[key] = value
+        if tools and isinstance(tools, list) and len(tools) > 0:
+            payload["tools"] = tools
+        if not thinking and "chat_template_kwargs" not in payload:
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
+        return payload
+
+    def _consume_stream(
+        self,
+        resp: "requests.Response",
+        deadline: float,
+        on_token: Optional[Callable[[str], None]],
+        chat_model: str,
+        request_id: str,
+    ) -> Dict[str, Any]:
+        """Consume one SSE stream, assemble tool calls and return the chat shape.
+
+        Content deltas are forwarded to ``on_token`` exactly once per SSE
+        delta. Tool-call fragments are buffered by index/id/name/arguments
+        and only returned after every argument string is valid JSON; an
+        incomplete tool call is an error and is never executed by the caller.
+        """
+        states: Dict[int, Dict[str, Any]] = {}
+        usage: Optional[Dict[str, Any]] = None
+        completed = False
+        emitted_content = False
+        emitted_tools = False
+
+        try:
+            for raw in iter_stream_lines(resp, deadline):
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", errors="ignore") if isinstance(raw, bytes) else raw
+                if not line.startswith("data:"):
+                    continue
+                payload_str = line[len("data:"):].strip()
+                if payload_str == "[DONE]":
+                    completed = True
+                    break
+                try:
+                    chunk = json.loads(payload_str)
+                except json.JSONDecodeError:
+                    # Keep-alive or malformed frame: skip it. A stream that
+                    # never finishes is caught below.
+                    debug_log("LLM stream: invalid SSE JSON chunk skipped", "llm")
+                    continue
+                if not isinstance(chunk, dict):
+                    continue
+                if isinstance(chunk.get("usage"), dict):
+                    usage = chunk["usage"]
+                choices = chunk.get("choices")
+                if not isinstance(choices, list):
+                    continue
+                for choice in choices:
+                    if not isinstance(choice, dict):
+                        continue
+                    index = choice.get("index", 0)
+                    state = states.setdefault(index, {
+                        "content": "",
+                        "tool_calls": {},
+                        "finish_reason": None,
+                    })
+                    delta = choice.get("delta")
+                    if not isinstance(delta, dict):
+                        delta = {}
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        state["content"] += content
+                        emitted_content = True
+                        if on_token is not None:
+                            on_token(content)
+                    tool_deltas = delta.get("tool_calls")
+                    if isinstance(tool_deltas, list):
+                        for tool_delta in tool_deltas:
+                            if not isinstance(tool_delta, dict):
+                                continue
+                            tool_index = tool_delta.get("index", 0)
+                            tool_state = state["tool_calls"].setdefault(tool_index, {
+                                "id": "",
+                                "name": "",
+                                "arguments": "",
+                            })
+                            if tool_delta.get("id") is not None:
+                                tool_state["id"] = str(tool_delta["id"])
+                            function = tool_delta.get("function")
+                            if isinstance(function, dict):
+                                name = function.get("name")
+                                if isinstance(name, str) and name:
+                                    if not tool_state["name"]:
+                                        tool_state["name"] = name
+                                    elif not tool_state["name"].endswith(name):
+                                        tool_state["name"] += name
+                                arguments = function.get("arguments")
+                                if isinstance(arguments, str) and arguments:
+                                    tool_state["arguments"] += arguments
+                                    emitted_tools = True
+                    finish_reason = choice.get("finish_reason")
+                    if isinstance(finish_reason, str) and finish_reason:
+                        state["finish_reason"] = finish_reason
+        except requests.exceptions.Timeout:
+            if emitted_content or emitted_tools:
+                raise LLMServerError(
+                    "LLM stream timed out after partial output",
+                    error_type="stream_partial", detail="read timeout",
+                ) from None
+            raise
+        except requests.exceptions.ConnectionError:
+            if emitted_content or emitted_tools:
+                raise LLMServerError(
+                    "LLM stream disconnected after partial output",
+                    error_type="stream_partial", detail="connection error",
+                ) from None
+            raise
+        except Exception as exc:
+            if emitted_content or emitted_tools:
+                raise LLMServerError(
+                    "LLM stream failed after partial output",
+                    error_type="stream_partial", detail=type(exc).__name__,
+                ) from exc
+            raise
+
+        check_stream_deadline(deadline)
+
+        tool_calls: List[Dict[str, Any]] = []
+        for index in sorted(states):
+            state = states[index]
+            for tool_index in sorted(state["tool_calls"]):
+                tool_state = state["tool_calls"][tool_index]
+                if not tool_state["name"]:
+                    if emitted_content:
+                        raise LLMServerError(
+                            "LLM stream ended with an incomplete tool call name",
+                            error_type="stream_partial",
+                        )
+                    raise LLMServerError(
+                        "LLM stream contained an incomplete tool call",
+                        error_type="incomplete_stream",
+                    )
+                raw_arguments = tool_state["arguments"]
+                try:
+                    arguments = json.loads(raw_arguments) if raw_arguments else {}
+                except json.JSONDecodeError:
+                    if emitted_content:
+                        raise LLMServerError(
+                            "LLM stream ended with incomplete tool arguments",
+                            error_type="stream_partial",
+                        )
+                    raise LLMServerError(
+                        "LLM stream contained incomplete tool arguments",
+                        error_type="incomplete_stream",
+                    )
+                if not isinstance(arguments, dict):
+                    if emitted_content:
+                        raise LLMServerError(
+                            "LLM stream tool arguments are not an object",
+                            error_type="stream_partial",
+                        )
+                    raise LLMServerError(
+                        "LLM stream tool arguments are not an object",
+                        error_type="invalid_tool_call",
+                    )
+                tool_calls.append({
+                    "id": tool_state["id"] or f"call_{index}_{tool_index}",
+                    "type": "function",
+                    "function": {
+                        "name": tool_state["name"],
+                        "arguments": arguments,
+                    },
+                })
+
+        content = next(
+            (state["content"] for state in states.values() if state["content"]),
+            "",
+        )
+        finish_reason = next(
+            (state["finish_reason"] for state in states.values() if state["finish_reason"]),
+            None,
+        )
+        if not completed and not finish_reason:
+            if emitted_content or emitted_tools:
+                raise LLMServerError(
+                    "LLM stream ended without a finish marker",
+                    error_type="stream_partial",
+                )
+            raise LLMServerError(
+                "LLM stream ended without content or finish marker",
+                error_type="incomplete_stream",
+            )
+
+        normalised: Dict[str, Any] = {
+            "message": {
+                "role": "assistant",
+                "content": content,
+                "tool_calls": tool_calls or None,
+            },
+            "choices": [{
+                "index": 0,
+                "finish_reason": finish_reason,
+                "message": {
+                    "role": "assistant",
+                    "content": content,
+                    "tool_calls": tool_calls or None,
+                },
+            }],
+        }
+        if usage is not None:
+            normalised["usage"] = usage
+        debug_log(
+            f"LLM-REQ {request_id} stream complete content_chars={len(content)} "
+            f"tool_calls={len(tool_calls)} usage={usage}",
+            "llm",
+        )
+        return normalised
+
+    def chat_stream(
+        self,
+        chat_model: str,
+        messages: List[Dict[str, Any]],
+        *,
+        timeout_sec: float = 30.0,
+        extra_options: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        thinking: bool = False,
+        on_token: Optional[Callable[[str], None]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Stream a chat completion and return the normalized chat response.
+
+        ``on_token`` is called once per content delta. If the stream fails
+        after content or tool fragments were emitted, an ``LLMServerError``
+        with ``error_type='stream_partial'`` is raised; the caller can keep
+        the partial output instead of re-running the full request. Failures
+        before any output are raised as normal errors so the caller can fall
+        back to a non-streaming request.
+        """
+        payload = self._build_stream_payload(
+            chat_model, messages, extra_options, tools, thinking,
+        )
+        deadline = time.monotonic() + timeout_sec
+        self.last_error = None
+        request_id = uuid.uuid4().hex[:8]
+        debug_log(
+            f"LLM-STREAM {request_id} started endpoint={self._base_url} "
+            f"model={chat_model} timeout={timeout_sec:g}s tools={len(tools or [])}",
+            "llm",
+        )
+        attempt = 0
+        while attempt < 2:
+            remaining = timeout_sec if attempt == 0 else deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            try:
+                with http.post(
+                    f"{self._base_url}/chat/completions",
+                    json=payload,
+                    headers=self._headers(),
+                    timeout=remaining,
+                    stream=True,
+                ) as resp:
+                    resp.raise_for_status()
+                    return self._consume_stream(
+                        resp, deadline, on_token, chat_model, request_id,
+                    )
+            except requests.exceptions.HTTPError as exc:
+                status = exc.response.status_code if exc.response is not None else None
+                detail = _http_error_detail(exc, (self._api_key,))
+                if attempt == 0 and status == 400 and "stream_options" in payload:
+                    payload.pop("stream_options", None)
+                    attempt += 1
+                    continue
+                if attempt == 0 and status == 400 and 'response_format' in payload:
+                    payload.pop('response_format', None)
+                    attempt += 1
+                    continue
+                if status == 400 and tools:
+                    self.last_error = LLMServerError(
+                        "Model rejected native tool calls",
+                        endpoint=self._base_url, model=chat_model,
+                        status=status, error_type="tools_unsupported", detail=detail,
+                    )
+                    _mark_capability_unsupported(
+                        self._base_url, chat_model, _NATIVE_TOOLS_UNSUPPORTED,
+                    )
+                    raise ToolsNotSupportedError(
+                        f"Model {chat_model!r} returned HTTP 400 - native tools API "
+                        f"not supported ({detail})"
+                    ) from exc
+                if status == 400 and re.search(r"context|token|maximum", detail, re.IGNORECASE):
+                    self.last_error = LLMServerError(
+                        "LLM request exceeded the model context",
+                        endpoint=self._base_url, model=chat_model,
+                        status=status, error_type="context_overflow", detail=detail,
+                    )
+                    raise ContextOverflowError(detail) from exc
+                if status == 400 and re.search(r"no models loaded|load a model", detail, re.IGNORECASE):
+                    self.last_error = LLMServerError(
+                        "No model loaded in LM Studio",
+                        endpoint=self._base_url, model=chat_model,
+                        status=status, error_type="no_model_loaded", detail=detail,
+                    )
+                    raise LLMServerError(
+                        "No model loaded in LM Studio. Please load a model in "
+                        "the LM Studio developer page or use 'lms load'.",
+                        endpoint=self._base_url, model=chat_model,
+                        status=status, error_type="no_model_loaded", detail=detail,
+                    ) from exc
+                if attempt == 0 and status in _RETRYABLE_HTTP_STATUS:
+                    self.last_error = LLMServerError(
+                        f"LLM server temporarily unavailable (HTTP {status})",
+                        endpoint=self._base_url, model=chat_model,
+                        status=status, error_type=f"http_{status}",
+                        detail=detail, retryable=True,
+                    )
+                    attempt += 1
+                    time.sleep(0.4)
+                    continue
+                self.last_error = LLMServerError(
+                    f"LLM request failed (HTTP {status})",
+                    endpoint=self._base_url, model=chat_model,
+                    status=status, error_type=f"http_{status}", detail=detail,
+                )
+                raise self.last_error
+            except requests.exceptions.Timeout:
+                self.last_error = LLMServerError(
+                    "LLM stream timed out",
+                    endpoint=self._base_url, model=chat_model,
+                    error_type="timeout", detail="timeout after timeout",
+                )
+                raise self.last_error
+            except requests.exceptions.ConnectionError as exc:
+                if attempt == 0 and not _is_connection_refused(exc):
+                    self.last_error = LLMServerError(
+                        "LLM stream connection failed transiently",
+                        endpoint=self._base_url, model=chat_model,
+                        error_type="connection_error",
+                        detail="transient connection failure", retryable=True,
+                    )
+                    attempt += 1
+                    time.sleep(0.4)
+                    continue
+                self.last_error = LLMServerError(
+                    "LLM stream connection failed",
+                    endpoint=self._base_url, model=chat_model,
+                    error_type=("connection_refused" if _is_connection_refused(exc)
+                                else "connection_error"),
+                    detail=_describe_connection_error(exc),
+                )
+                raise self.last_error
+            except LLMServerError:
+                raise
+            except Exception as exc:
+                self.last_error = LLMServerError(
+                    "LLM stream failed",
+                    endpoint=self._base_url, model=chat_model,
+                    error_type=type(exc).__name__,
+                )
+                raise self.last_error
+
+        if self.last_error is not None:
+            raise self.last_error
+        raise LLMServerError(
+            "LLM stream did not complete",
+            endpoint=self._base_url, model=chat_model,
+            error_type="incomplete_stream",
+        )
+
     # ── embeddings & discovery ────────────────────────────────────────
 
     def embed(
