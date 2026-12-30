@@ -1651,6 +1651,16 @@ def _run_daemon(smoke_test: bool = False) -> None:
     print(f"📋 Config file: {get_config_path()}", flush=True)
     print(f"🧠 Using chat model: {cfg.llm_chat_model}", flush=True)
     print(f"🔗 LLM base URL: {cfg.llm_base_url}", flush=True)
+    # Quick LM Studio health check at startup (non-blocking).
+    try:
+        from .lm_studio import server_reachable
+        if server_reachable(cfg.llm_base_url, timeout=2.0):
+            print("✓ LM Studio server is reachable", flush=True)
+        else:
+            print("⚠️ LM Studio server is not reachable — Jarvis will try to "
+                  "start it on the first chat turn", flush=True)
+    except Exception:
+        pass
     from .tools.builtin.timer import initialise_timer_manager
     timer_manager = initialise_timer_manager()
     db = Database(cfg.db_path, cfg.sqlite_vss_path)

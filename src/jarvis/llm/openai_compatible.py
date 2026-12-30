@@ -620,6 +620,19 @@ class OpenAICompatibleBackend(LLMBackend):
                     )
                     print(f"  ⚠️ LLM HTTP 400 (context overflow): {detail}", flush=True)
                     raise ContextOverflowError(detail) from exc
+                if status == 400 and re.search(r"no models loaded|load a model", detail, re.IGNORECASE):
+                    self.last_error = LLMServerError(
+                        "No model loaded in LM Studio",
+                        endpoint=self._base_url, model=chat_model,
+                        status=status, error_type="no_model_loaded", detail=detail,
+                    )
+                    print(f"  ⚠️ LLM HTTP 400 (no model loaded): {detail}", flush=True)
+                    raise LLMServerError(
+                        "No model loaded in LM Studio. Please load a model in "
+                        "the LM Studio developer page or use 'lms load'.",
+                        endpoint=self._base_url, model=chat_model,
+                        status=status, error_type="no_model_loaded", detail=detail,
+                    ) from exc
                 if status == 400 and tools:
                     self.last_error = LLMServerError(
                         "Model rejected native tool calls",
