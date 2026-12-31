@@ -80,6 +80,7 @@ CATEGORIES = [
     ("memory", "🧠 Memory & Dialogue"),
     ("location", "📍 Location"),
     ("features", "✨ Features"),
+    ("wled", "🌈 WLED LED STRIP"),
     ("startup", "🚀 Startup"),
     ("ui", "🎨 Appearance"),
     ("mcps", "🔌 MCP Servers"),
@@ -636,6 +637,8 @@ class SettingsWindow(QDialog):
                 page = self._build_voice_control_page()
             elif cat_key == "lm_studio":
                 page = self._build_lm_studio_page()
+            elif cat_key == "wled":
+                page = self._build_wled_page()
             else:
                 cat_fields = fields_by_cat.get(cat_key, [])
                 if not cat_fields:
@@ -1140,6 +1143,530 @@ class SettingsWindow(QDialog):
         scroll.setWidget(container)
         return scroll
 
+    # -- WLED LED strip page ------------------------------------------------
+
+    def _build_wled_page(self) -> QWidget:
+        """Build the dedicated WLED LED strip settings page."""
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+
+        container = QWidget()
+        layout = QVBoxLayout(container)
+        layout.setContentsMargins(16, 16, 16, 16)
+        layout.setSpacing(12)
+
+        title = QLabel("🌈 WLED LED Strip")
+        title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        layout.addWidget(title)
+
+        desc = QLabel(
+            "WLED receives complete DDP frames over UDP (default port 4048). "
+            "This page controls only the WLED output; OpenRGB/HyperX/ROCCAT "
+            "lighting and Jarvis state handling are unchanged."
+        )
+        desc.setWordWrap(True)
+        desc.setStyleSheet("color: #a1a1aa; font-size: 12px;")
+        layout.addWidget(desc)
+
+        self._wled_widgets: Dict[str, Any] = {}
+        form = QFormLayout()
+        form.setSpacing(10)
+
+        enable_cb = QCheckBox("Enable WLED output (master switch)")
+        enable_cb.setChecked(bool(self._merged.get("wled_enabled", False)))
+        enable_cb.setToolTip(
+            "When disabled, Jarvis stops sending WLED frames entirely. "
+            "OpenRGB lighting is untouched."
+        )
+        enable_cb.toggled.connect(self._on_wled_enabled_toggled)
+        self._wled_widgets["wled_enabled"] = enable_cb
+        form.addRow("", enable_cb)
+
+        power_cb = QCheckBox("Strip power (off = darken WLED only)")
+        power_cb.setChecked(
+            bool(self._merged.get("wled_power_enabled", True))
+        )
+        power_cb.setToolTip(
+            "Off sends one black frame to the WLED strip only. Jarvis and "
+            "OpenRGB keep running. On restores the current WLED animation "
+            "with a fade from black."
+        )
+        power_cb.toggled.connect(self._on_wled_power_toggled)
+        self._wled_widgets["wled_power_enabled"] = power_cb
+        form.addRow("", power_cb)
+
+        host = QLineEdit(str(self._merged.get("wled_host", "") or ""))
+        host.setPlaceholderText("192.168.1.100")
+        host.setClearButtonEnabled(True)
+        host.setToolTip("WLED host/IP address. Applied when you press Save.")
+        host.textChanged.connect(lambda _text: self._mark_wled_dirty())
+        self._wled_widgets["wled_host"] = host
+        form.addRow("WLED host", host)
+
+        port = QSpinBox()
+        port.setRange(1, 65535)
+        port.setValue(int(self._merged.get("wled_port", 4048) or 4048))
+        port.setToolTip("WLED DDP UDP port (default 4048). Applied on Save.")
+        self._wled_widgets["wled_port"] = port
+        form.addRow("DDP port", port)
+
+        count = QSpinBox()
+        count.setRange(0, 262144)
+        count.setValue(int(self._merged.get("wled_led_count", 0) or 0))
+        count.setToolTip(
+            "Number of LEDs in the configured WLED strip. Set 0 when segments "
+            "fully define the strip length."
+        )
+        self._wled_widgets["wled_led_count"] = count
+        form.addRow("LED count", count)
+
+        fps = QSpinBox()
+        fps.setRange(1, 60)
+        fps.setValue(int(round(float(self._merged.get("wled_fps", 20.0) or 20.0))))
+        fps.setSuffix(" FPS")
+        fps.setToolTip(
+            "Target WLED frame rate (1-60). Jarvis sends at up to 60 FPS; "
+            "the driver adapts downward under send failures."
+        )
+        self._wled_widgets["wled_fps"] = fps
+        form.addRow("Frame rate", fps)
+
+        segments = QLineEdit()
+        segments.setPlaceholderText("0-180,180-360  (empty = full strip)")
+        segments.setToolTip(
+            "Comma-separated half-open segments as start-stop. They must tile "
+            "the strip without gaps or overlaps. Leave empty for one segment "
+            "covering LED count."
+        )
+        segments.setText(self._format_wled_segments(
+            self._merged.get("wled_segments") or []
+        ))
+        segments.textChanged.connect(lambda _text: self._mark_wled_dirty())
+        self._wled_widgets["wled_segments_text"] = segments
+        form.addRow("Segments (start-stop)", segments)
+
+        timeout = QSpinBox()
+        timeout.setRange(100, 60000)
+        timeout.setSingleStep(100)
+        timeout.setValue(int(self._merged.get("wled_timeout_ms", 500) or 500))
+        timeout.setSuffix(" ms")
+        timeout.setToolTip(
+            "No successful frame within this timeout triggers an automatic "
+            "resync/reconnect when auto-reconnect is enabled."
+        )
+        self._wled_widgets["wled_timeout_ms"] = timeout
+        form.addRow("Connection timeout", timeout)
+
+        connect_cb = QCheckBox("Connect on start")
+        connect_cb.setChecked(
+            bool(self._merged.get("wled_connect_on_start", True))
+        )
+        connect_cb.setToolTip("Send the first frame immediately when WLED starts.")
+        self._wled_widgets["wled_connect_on_start"] = connect_cb
+        form.addRow("", connect_cb)
+
+        reconnect_cb = QCheckBox("Auto-reconnect after loss")
+        reconnect_cb.setChecked(
+            bool(self._merged.get("wled_auto_reconnect", True))
+        )
+        reconnect_cb.setToolTip(
+            "Retry automatically after timeouts/send failures. When off, the "
+            "status shows that a manual Reconnect is required."
+        )
+        self._wled_widgets["wled_auto_reconnect"] = reconnect_cb
+        form.addRow("", reconnect_cb)
+
+        layout.addLayout(form)
+
+        btn_row = QHBoxLayout()
+        btn_row.setSpacing(8)
+        test_btn = QPushButton("🌐 Test Connection")
+        test_btn.clicked.connect(self._test_wled_connection)
+        reconnect_btn = QPushButton("🔄 Reconnect WLED")
+        reconnect_btn.clicked.connect(self._reconnect_wled)
+        btn_row.addWidget(test_btn)
+        btn_row.addWidget(reconnect_btn)
+        btn_row.addStretch()
+        layout.addLayout(btn_row)
+
+        self._wled_status = QLabel("WLED status: loading...")
+        self._wled_status.setWordWrap(True)
+        self._wled_status.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        layout.addWidget(self._wled_status)
+
+        self._wled_test_status = QLabel("")
+        self._wled_test_status.setWordWrap(True)
+        self._wled_test_status.setStyleSheet(
+            "color: #94a3b8; font-size: 11px;"
+        )
+        layout.addWidget(self._wled_test_status)
+
+        note = QLabel(
+            "Enable/power toggles apply immediately. IP, port, LED count, "
+            "segments, FPS, timeout and reconnect settings apply when you press "
+            "Save. Connection loss is retried automatically when auto-reconnect "
+            "is enabled; otherwise use Reconnect WLED. DDP has no ACK, so a "
+            "successful test means the frame was sent, not that WLED acknowledged it."
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("color: #94a3b8; font-size: 11px;")
+        layout.addWidget(note)
+        layout.addStretch()
+
+        self._wled_dirty = False
+        self._wled_status_timer = QTimer(self)
+        self._wled_status_timer.setInterval(2000)
+        self._wled_status_timer.timeout.connect(self._refresh_wled_status)
+        self._wled_status_timer.start()
+
+        self._refresh_wled_status()
+        scroll.setWidget(container)
+        return scroll
+
+    def _wled_action(self, name: str, *args):
+        """Call a live WLED action from the desktop app, if provided."""
+        action = self._rgb_actions.get(name)
+        if action is None:
+            return None
+        try:
+            return action(*args)
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+
+    def _parse_wled_segments(self, text: str) -> list[dict]:
+        """Parse ``start-stop[,start-stop]`` into WLED segment mappings."""
+        text = (text or "").strip()
+        if not text:
+            return []
+        segments: list[dict] = []
+        for part in text.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "-" in part:
+                start_text, stop_text = part.split("-", 1)
+            elif ":" in part:
+                start_text, stop_text = part.split(":", 1)
+            else:
+                raise ValueError(
+                    f"Invalid WLED segment {part!r}; use start-stop "
+                    "(for example 0-180)."
+                )
+            try:
+                start = int(start_text.strip())
+                stop = int(stop_text.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid WLED segment {part!r}; start/stop must be integers."
+                ) from exc
+            if start < 0 or stop <= start:
+                raise ValueError(
+                    f"Invalid WLED segment {part!r}: need 0 = start < stop."
+                )
+            segments.append({"start": start, "stop": stop})
+        return segments
+
+    def _format_wled_segments(self, segments) -> str:
+        parts = []
+        for segment in segments or []:
+            if isinstance(segment, dict):
+                start = segment.get("start", segment.get("from"))
+                stop = segment.get("stop", segment.get("to"))
+            elif hasattr(segment, "start") and hasattr(segment, "stop"):
+                start, stop = segment.start, segment.stop
+            else:
+                continue
+            if start is None or stop is None:
+                continue
+            parts.append(f"{int(start)}-{int(stop)}")
+        return ",".join(parts)
+
+    def _wled_values(self) -> tuple[dict, str]:
+        """Read the WLED page and validate it with the real WLEDConfig."""
+        widgets = getattr(self, "_wled_widgets", {})
+        if not widgets:
+            return {}, "WLED settings are not available."
+        try:
+            segments = self._parse_wled_segments(
+                widgets["wled_segments_text"].text()
+            )
+        except ValueError as exc:
+            return {}, str(exc)
+        values = {
+            "wled_enabled": bool(widgets["wled_enabled"].isChecked()),
+            "wled_power_enabled": bool(
+                widgets["wled_power_enabled"].isChecked()
+            ),
+            "wled_host": str(widgets["wled_host"].text()).strip(),
+            "wled_port": int(widgets["wled_port"].value()),
+            "wled_led_count": int(widgets["wled_led_count"].value()),
+            "wled_segments": segments,
+            "wled_fps": float(widgets["wled_fps"].value()),
+            "wled_timeout_ms": int(widgets["wled_timeout_ms"].value()),
+            "wled_connect_on_start": bool(
+                widgets["wled_connect_on_start"].isChecked()
+            ),
+            "wled_auto_reconnect": bool(
+                widgets["wled_auto_reconnect"].isChecked()
+            ),
+        }
+        try:
+            from jarvis.rgb.wled_driver import WLEDConfig
+
+            WLEDConfig.from_mapping(values)
+        except Exception as exc:
+            return values, str(exc)
+        return values, ""
+
+    def _mark_wled_dirty(self, *_args) -> None:
+        self._wled_dirty = True
+        self._refresh_wled_status()
+
+    def _refresh_wled_status(self) -> None:
+        label = getattr(self, "_wled_status", None)
+        if label is None:
+            return
+        result = self._wled_action("get_wled_status")
+        status = None
+        if isinstance(result, dict) and result.get("ok") and not result.get(
+            "pending"
+        ):
+            status = result.get("status", result)
+        if not isinstance(status, dict):
+            try:
+                from jarvis.rgb.status import read_status
+
+                status = read_status()
+            except Exception:
+                status = None
+        if not isinstance(status, dict) or "wled" not in status:
+            label.setText(
+                "WLED status: unavailable. Start Jarvis/daemon, or check that "
+                "the RGB/WLED manager is running."
+            )
+            label.setStyleSheet("color: #f59e0b; font-size: 11px;")
+            return
+
+        wled = status.get("wled") or {}
+        master = bool(status.get("wled_enabled", wled.get("enabled", False)))
+        power = bool(status.get("wled_power", wled.get("power_enabled", False)))
+        if not master:
+            text = "WLED: disabled by the master checkbox (OpenRGB unchanged)."
+            color = "#94a3b8"
+        elif not power:
+            text = ("WLED: enabled, but strip power is off — the WLED strip is "
+                    "darkened while Jarvis/OpenRGB keep running.")
+            color = "#f59e0b"
+        else:
+            state = "connected" if wled.get("connected") else "disconnected"
+            text = (
+                f"WLED: {state} at {wled.get('host', '?')}:"
+                f"{wled.get('port', '?')} • {wled.get('led_count', '?')} LEDs "
+                f"• {float(wled.get('fps', 0) or 0):.0f} FPS "
+                f"(target {float(wled.get('configured_fps', 0) or 0):.0f})"
+            )
+            if wled.get("test_active"):
+                text += " • test pattern active"
+            if wled.get("last_error"):
+                text += "\n⚠️ " + str(wled["last_error"])
+            elif not wled.get("connected"):
+                if wled.get("auto_reconnect", True):
+                    text += "\n⚠️ Waiting for WLED; automatic retry is enabled."
+                else:
+                    text += "\n⚠️ Disconnected. Reconnect manually."
+            color = "#22c55e" if wled.get("connected") else "#f59e0b"
+        if getattr(self, "_wled_dirty", False):
+            text += " • unsaved changes"
+        label.setText(text)
+        label.setStyleSheet(f"color: {color}; font-size: 11px;")
+
+    def _show_wled_result(self, result, success_text: str) -> None:
+        label = getattr(self, "_wled_test_status", None)
+        if label is None:
+            return
+        if not isinstance(result, dict):
+            label.setText(success_text)
+            label.setStyleSheet("color: #22c55e; font-size: 11px;")
+            return
+        if result.get("ok") is False:
+            label.setText(f"⚠️ {result.get('error', 'WLED action failed')}")
+            label.setStyleSheet("color: #ef4444; font-size: 11px;")
+            return
+        if result.get("pending"):
+            label.setText(success_text + " (waiting for daemon status…)")
+            label.setStyleSheet("color: #f59e0b; font-size: 11px;")
+            return
+        status = result.get("status") or {}
+        wled = status.get("wled") or {}
+        text = success_text
+        if wled.get("last_error"):
+            text += "\n⚠️ " + str(wled["last_error"])
+        elif not wled.get("connected"):
+            text += "\n⚠️ WLED is not reporting a connected DDP peer."
+        label.setText(text)
+        label.setStyleSheet(
+            "color: #ef4444" if wled.get("last_error") else "#22c55e",
+            "font-size: 11px;",
+        )
+
+    def _apply_wled_form(self, *, enabled=None, power=None) -> dict:
+        """Apply the current form (with an enable/power override) live."""
+        values, error = self._wled_values()
+        if error:
+            return {"ok": False, "error": error}
+        if enabled is not None:
+            values["wled_enabled"] = bool(enabled)
+        if power is not None:
+            values["wled_power_enabled"] = bool(power)
+        return self._wled_action("apply_wled_config", values)
+
+    def _on_wled_enabled_toggled(self, checked: bool) -> None:
+        widget = self._wled_widgets.get("wled_enabled")
+        old = bool(self._merged.get("wled_enabled", False))
+        self._merged["wled_enabled"] = bool(checked)
+        result = self._wled_action("set_wled_enabled", bool(checked))
+        original_result = result
+        if (isinstance(result, dict) and result.get("ok") is False
+                and "not configured" in str(result.get("error", "")).lower()):
+            # The daemon started with WLED disabled, so it has no live WLED
+            # config yet. Apply the full form (including this toggle) instead.
+            fallback = self._apply_wled_form(enabled=bool(checked))
+            if isinstance(fallback, dict) and fallback.get("ok") is not False:
+                result = fallback
+            else:
+                result = original_result if original_result is not None else fallback
+        if isinstance(result, dict) and result.get("ok") is False:
+            if widget is not None:
+                widget.blockSignals(True)
+                widget.setChecked(old)
+                widget.blockSignals(False)
+            self._merged["wled_enabled"] = old
+            self._wled_test_status.setText(
+                f"⚠️ Could not apply WLED master toggle: "
+                f"{result.get('error', 'unknown error')}"
+            )
+            self._wled_test_status.setStyleSheet(
+                "color: #ef4444; font-size: 11px;"
+            )
+        self._refresh_wled_status()
+
+    def _on_wled_power_toggled(self, checked: bool) -> None:
+        widget = self._wled_widgets.get("wled_power_enabled")
+        old = bool(self._merged.get("wled_power_enabled", True))
+        self._merged["wled_power_enabled"] = bool(checked)
+        result = self._wled_action("set_wled_power", bool(checked))
+        original_result = result
+        if (isinstance(result, dict) and result.get("ok") is False
+                and "not configured" in str(result.get("error", "")).lower()):
+            fallback = self._apply_wled_form(power=bool(checked))
+            if isinstance(fallback, dict) and fallback.get("ok") is not False:
+                result = fallback
+            else:
+                result = original_result if original_result is not None else fallback
+        if isinstance(result, dict) and result.get("ok") is False:
+            if widget is not None:
+                widget.blockSignals(True)
+                widget.setChecked(old)
+                widget.blockSignals(False)
+            self._merged["wled_power_enabled"] = old
+            self._wled_test_status.setText(
+                f"⚠️ Could not apply WLED power toggle: "
+                f"{result.get('error', 'unknown error')}"
+            )
+            self._wled_test_status.setStyleSheet(
+                "color: #ef4444; font-size: 11px;"
+            )
+        self._refresh_wled_status()
+
+    def _test_wled_connection(self) -> None:
+        result = self._wled_action("test_wled")
+        self._show_wled_result(
+            result,
+            "Test pattern sent. DDP has no ACK; WLED must be running and "
+            "reachable for the strip to light up.",
+        )
+        QTimer.singleShot(1200, self._refresh_wled_status)
+
+    def _reconnect_wled(self) -> None:
+        result = self._wled_action("reconnect_wled")
+        if isinstance(result, dict) and result.get("ok") is False:
+            self._show_wled_result(
+                result, "Reconnect failed."
+            )
+        else:
+            self._wled_test_status.setText(
+                "Reconnect requested; waiting for the next resync…"
+            )
+            self._wled_test_status.setStyleSheet(
+                "color: #f59e0b; font-size: 11px;"
+            )
+        QTimer.singleShot(1200, self._refresh_wled_status)
+
+    def _reset_wled_widgets(self) -> None:
+        defaults = self._defaults
+        widgets = getattr(self, "_wled_widgets", {})
+        if not widgets:
+            return
+        for widget in widgets.values():
+            widget.blockSignals(True)
+        try:
+            widgets["wled_enabled"].setChecked(
+                bool(defaults.get("wled_enabled", False))
+            )
+            widgets["wled_power_enabled"].setChecked(
+                bool(defaults.get("wled_power_enabled", True))
+            )
+            widgets["wled_host"].setText(
+                str(defaults.get("wled_host", "") or "")
+            )
+            widgets["wled_port"].setValue(
+                int(defaults.get("wled_port", 4048) or 4048)
+            )
+            widgets["wled_led_count"].setValue(
+                int(defaults.get("wled_led_count", 0) or 0)
+            )
+            widgets["wled_fps"].setValue(
+                int(round(float(defaults.get("wled_fps", 20.0) or 20.0)))
+            )
+            widgets["wled_segments_text"].setText(
+                self._format_wled_segments(defaults.get("wled_segments") or [])
+            )
+            widgets["wled_timeout_ms"].setValue(
+                int(defaults.get("wled_timeout_ms", 500) or 500)
+            )
+            widgets["wled_connect_on_start"].setChecked(
+                bool(defaults.get("wled_connect_on_start", True))
+            )
+            widgets["wled_auto_reconnect"].setChecked(
+                bool(defaults.get("wled_auto_reconnect", True))
+            )
+        finally:
+            for widget in widgets.values():
+                widget.blockSignals(False)
+        self._merged.update({
+            "wled_enabled": bool(defaults.get("wled_enabled", False)),
+            "wled_power_enabled": bool(
+                defaults.get("wled_power_enabled", True)
+            ),
+            "wled_host": str(defaults.get("wled_host", "") or ""),
+            "wled_port": int(defaults.get("wled_port", 4048) or 4048),
+            "wled_led_count": int(defaults.get("wled_led_count", 0) or 0),
+            "wled_fps": float(defaults.get("wled_fps", 20.0) or 20.0),
+            "wled_segments": list(defaults.get("wled_segments") or []),
+            "wled_timeout_ms": int(
+                defaults.get("wled_timeout_ms", 500) or 500
+            ),
+            "wled_connect_on_start": bool(
+                defaults.get("wled_connect_on_start", True)
+            ),
+            "wled_auto_reconnect": bool(
+                defaults.get("wled_auto_reconnect", True)
+            ),
+        })
+        self._wled_dirty = False
+        self._refresh_wled_status()
+
     def _test_lm_studio_connection(self) -> None:
         """Test whether the LM Studio server is reachable."""
         from jarvis.lm_studio import server_reachable, _base_url
@@ -1597,6 +2124,17 @@ class SettingsWindow(QDialog):
 
     def _on_save(self) -> None:
         """Collect values from widgets and save to config.json."""
+        # Validate the custom WLED page before writing anything.  Invalid
+        # geometry must not be persisted as a configuration that disables
+        # WLED silently in the daemon.
+        wled_values, wled_error = self._wled_values()
+        if wled_error:
+            QMessageBox.warning(
+                self, "⚠️ WLED LED Strip",
+                f"Fix the WLED settings before saving:\n\n{wled_error}"
+            )
+            return
+
         # Start from existing config (preserves keys we don't show in UI)
         config = dict(self._current_config)
 
@@ -1638,6 +2176,15 @@ class SettingsWindow(QDialog):
         else:
             config.pop("mcps", None)
 
+        # Custom WLED page: persist non-defaults using the same minimal-config
+        # invariant as the generated fields.
+        for _key, _val in wled_values.items():
+            _default = self._defaults.get(_key)
+            if _is_default_value(_val, _default):
+                config.pop(_key, None)
+            else:
+                config[_key] = _val
+
         if _save_json(self._config_path, config):
             debug_log(f"settings saved to {self._config_path}", "settings")
             # Notify live theme manager.
@@ -1653,10 +2200,41 @@ class SettingsWindow(QDialog):
                     tm.set_core_theme(_ct)
             except Exception:
                 pass
-            QMessageBox.information(
-                self, "✅ Saved",
-                "Settings saved. Theme applied immediately."
+            # Apply the live WLED driver without restarting Jarvis/OpenRGB.
+            # In subprocess mode the daemon applies it and the status file
+            # updates; in bundled mode the manager is called directly.
+            apply_note = ""
+            apply_result = self._wled_action(
+                "apply_wled_config", wled_values
             )
+            if isinstance(apply_result, dict) and apply_result.get("ok") is False:
+                apply_note = (
+                    "\n\n⚠️ WLED live apply failed: "
+                    f"{apply_result.get('error', 'unknown error')}\n"
+                    "Settings were saved. Check the WLED status below or "
+                    "restart Jarvis if the daemon cannot apply the new config."
+                )
+                QMessageBox.warning(
+                    self, "⚠️ Saved with WLED apply error",
+                    "Settings saved." + apply_note,
+                )
+            else:
+                if isinstance(apply_result, dict) and apply_result.get("pending"):
+                    apply_note = (
+                        "\n\nWLED settings queued for the daemon; the status "
+                        "line will update shortly."
+                    )
+                elif apply_result is not None:
+                    apply_note = "\n\nWLED settings applied live."
+                else:
+                    apply_note = (
+                        "\n\nWLED settings saved (live apply unavailable in "
+                        "this mode)."
+                    )
+                QMessageBox.information(
+                    self, "✅ Saved",
+                    "Settings saved. Theme applied immediately." + apply_note,
+                )
             self.accept()
         else:
             QMessageBox.warning(
@@ -1688,6 +2266,10 @@ class SettingsWindow(QDialog):
         # Clear MCP configs
         self._mcp_configs = {}
         self._refresh_mcp_list()
+
+        # Reset the custom WLED page (signals blocked; no live apply here,
+        # matching the existing reset behavior of not writing config.json).
+        self._reset_wled_widgets()
 
         debug_log("settings reset to defaults", "settings")
 

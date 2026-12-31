@@ -30,6 +30,8 @@ from .openrgb_controller import (
     RGBDevice,
     RGBZone,
 )
+from .wled_driver import WLEDConfig, WLEDDriver
+from .wled_effects import WLEDEffectRenderer
 
 logger = logging.getLogger(__name__)
 
@@ -67,6 +69,10 @@ class RGBConfig:
     audio_reaction: bool = True
     test_mode: bool = False
     status_path: str = ""  # empty => user data dir rgb_status.json
+    # Optional WLED DDP output.  Invalid geometry is reported through
+    # wled_config_error and disables only WLED; OpenRGB keeps running.
+    wled: Optional[WLEDConfig] = None
+    wled_config_error: str = ""
 
 
 @dataclass
@@ -102,7 +108,8 @@ class RGBStateManager:
         self._connected = False
         self._selected_devices: list[RGBDevice] = []
         self._base_color = RGBColor.from_hex(self.config.base_color_hex)
-        self._update_interval = 1.0 / 30.0  # 30 FPS
+        self._update_interval = 1.0 / 60.0   # WLED may target 60 FPS
+        self._openrgb_interval = 1.0 / 30.0  # OpenRGB keeps its 30 FPS cadence
         self._last_update = 0.0
         self._phase = 0.0
         self._audio_level = 0.0
@@ -119,6 +126,48 @@ class RGBStateManager:
         self._state_entered_at = time.monotonic()
         self._frame_counter = 0
         self._write_count = 0
+        self._wled_renderer = WLEDEffectRenderer()
+        self._wled_config = config.wled
+        self._wled_error = config.wled_config_error
+        # WLED has its own master switch.  It can run with OpenRGB disabled
+        # (WLED-only setup) while still sharing the same state/phase/audio
+        # timebase; OpenRGB simply stays disconnected.
+        self._wled_master_enabled = bool(
+            config.wled is not None
+            and config.wled.enabled
+            and not self._wled_error
+        )
+        self._wled_power = bool(
+            config.wled.power_enabled if config.wled is not None else False
+        )
+        self._wled: Optional[WLEDDriver] = None
+        self._wled_lock = threading.RLock()
+        self._mic_level: Optional[float] = None
+        self._last_openrgb_update = 0.0
+        self._last_tick = 0.0
+        self._wled_resync_displayed = False
+        # Keep the driver alive even when the strip output is off so an
+        # explicit power toggle can push black and a later power-on can
+        # resync without rebuilding the transport.  The driver's enabled flag
+        # still enforces the master checkbox.
+        if config.wled is not None and not self._wled_error:
+            try:
+                self._wled = WLEDDriver(config.wled)
+            except ValueError as exc:
+                self._wled_error = str(exc)
+                self._wled_master_enabled = False
+                logger.warning("WLED disabled: %s", exc)
+        if self._wled is not None:
+            try:
+                self._wled.start()
+                if self._wled_master_enabled and not self._wled_power:
+                    # Startup with the strip switch off: darken the WLED
+                    # strip only.  OpenRGB is untouched.
+                    self._wled.force_black()
+            except Exception as exc:
+                self._wled_error = str(exc)
+                self._wled_master_enabled = False
+                logger.warning("WLED start failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Public state/color API
@@ -143,7 +192,195 @@ class RGBStateManager:
             self._base_color = color
             self._last_update = 0.0
             self._last_verify = 0.0
+        if self._wled is not None and self._wled.power_enabled:
+            # A base-color change is a visual transition, not a hard frame
+            # jump.  The renderer starts a cross-fade on the next WLED tick.
+            self._wled_renderer.request_transition(time.monotonic(), 0.5)
         logger.debug("RGB base color set to %s", color.to_hex())
+
+    def _wled_config_payload(self, **overrides) -> WLEDConfig:
+        """Build a WLEDConfig from the current live settings plus overrides."""
+        if self._wled_config is None:
+            raise ValueError("WLED is not configured")
+        data = {
+            "enabled": self._wled_master_enabled,
+            "host": self._wled_config.host,
+            "port": self._wled_config.port,
+            "led_count": self._wled_config.led_count,
+            "segments": [
+                segment.as_dict() for segment in self._wled_config.segments
+            ],
+            "fps": self._wled_config.fps,
+            "timeout_ms": self._wled_config.timeout_ms,
+            "connect_on_start": self._wled_config.connect_on_start,
+            "auto_reconnect": self._wled_config.auto_reconnect,
+            "power_enabled": self._wled_power,
+        }
+        data.update(overrides)
+        return WLEDConfig.from_mapping(data)
+
+    def _apply_wled_config(self, config: WLEDConfig) -> dict:
+        """Apply a validated WLEDConfig to the live driver and renderer."""
+        old = self._wled_config
+        old_master = self._wled_master_enabled
+        old_power = self._wled_power
+        geometry_changed = (
+            old is None
+            or old.host != config.host
+            or old.port != config.port
+            or old.led_count != config.led_count
+            or old.segments != config.segments
+            or old.timeout_ms != config.timeout_ms
+            or old.connect_on_start != config.connect_on_start
+            or old.auto_reconnect != config.auto_reconnect
+        )
+        try:
+            if self._wled is None:
+                self._wled = WLEDDriver(config)
+            else:
+                self._wled.apply_config(config)
+            self._wled_config = config
+            self._wled_master_enabled = bool(config.enabled)
+            self._wled_power = bool(config.power_enabled)
+
+            if config.enabled and config.power_enabled:
+                if old is None or not old_master or not old_power or geometry_changed:
+                    # A master/power enable or a geometry change should not
+                    # pop from black; cross-fade the WLED-only profile.
+                    self._wled_renderer.fade_from_black(
+                        self._current_state(), config.led_count,
+                        time.monotonic(), 0.5,
+                    )
+                self._wled.start()
+            elif config.enabled and not config.power_enabled:
+                # Strip switch off: darken the WLED strip only.  OpenRGB and
+                # the Jarvis state are untouched.
+                self._wled.force_black()
+                self._wled_renderer.fade_from_black(
+                    self._current_state(), config.led_count,
+                    time.monotonic(), 0.35,
+                )
+            # Master disabled: stop sending entirely. No black frame is sent
+            # because the checkbox explicitly disables WLED output.
+            self._write_status()
+            return {"ok": True, "status": self.get_status()}
+        except Exception as exc:
+            self._wled_error = str(exc)
+            logger.warning("WLED apply failed: %s", exc)
+            self._write_status()
+            return {
+                "ok": False,
+                "error": str(exc),
+                "status": self.get_status(),
+            }
+
+    def set_wled_enabled(self, enabled: bool) -> dict:
+        """Enable/disable the master WLED output without touching OpenRGB."""
+        if self._wled_config is None:
+            return {"ok": False, "error": "WLED is not configured"}
+        try:
+            config = self._wled_config_payload(enabled=bool(enabled))
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return self._apply_wled_config(config)
+
+    def set_wled_power(self, power_on: bool) -> dict:
+        """Turn the WLED strip output on/off without affecting Jarvis/OpenRGB."""
+        if self._wled_config is None:
+            return {"ok": False, "error": "WLED is not configured"}
+        try:
+            config = self._wled_config_payload(power_enabled=bool(power_on))
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        return self._apply_wled_config(config)
+
+    def test_wled(self) -> dict:
+        """Send the WLED diagnostic pattern and return the resulting status."""
+        if self._wled is None:
+            return {"ok": False, "error": "WLED is not configured"}
+        if not self._wled_master_enabled:
+            return {"ok": False, "error": "WLED is disabled by the master checkbox"}
+        if not self._wled_power:
+            return {"ok": False, "error": "WLED strip output is off"}
+        try:
+            sent = self._wled.test_frame()
+        except Exception as exc:
+            return {"ok": False, "error": str(exc)}
+        self._write_status()
+        return {"ok": bool(sent), "status": self.get_status()}
+
+    def reconnect_wled(self) -> dict:
+        """Force a WLED socket resync without touching OpenRGB."""
+        if self._wled is None:
+            return {"ok": False, "error": "WLED is not configured"}
+        if not self._wled_master_enabled:
+            return {"ok": False, "error": "WLED is disabled by the master checkbox"}
+        try:
+            self._wled.reconnect()
+            self._write_status()
+            return {"ok": True, "status": self.get_status()}
+        except Exception as exc:
+            self._wled_error = str(exc)
+            self._write_status()
+            return {"ok": False, "error": str(exc), "status": self.get_status()}
+
+    def apply_wled_config(self, values: dict) -> dict:
+        """Apply a settings mapping to the live WLED driver (no daemon restart)."""
+        if not isinstance(values, dict):
+            return {"ok": False, "error": "WLED settings must be a mapping"}
+        data = dict(values)
+        data.setdefault("enabled", self._wled_master_enabled)
+        data.setdefault("power_enabled", self._wled_power)
+        try:
+            config = WLEDConfig.from_mapping(data)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": str(exc),
+                "status": self.get_status(),
+            }
+        return self._apply_wled_config(config)
+
+    def build_wled_frame(
+        self,
+        led_count: int | None = None,
+        state: Optional[JarvisRGBState] = None,
+        *,
+        force: bool = False,
+    ) -> list:
+        """Build a frame with the WLED-only effect profile.
+
+        This is the WLED counterpart of the shared OpenRGB engine.  OpenRGB
+        continues to use :meth:`_colors_for_count`; WLED never uses that
+        shared profile, so the two transports can have distinct visuals while
+        sharing state, phase, audio and brightness.
+        """
+        if self._wled is None:
+            raise RuntimeError("WLED is not configured")
+        count = int(
+            led_count if led_count is not None else self._wled.config.led_count
+        )
+        if state is None:
+            state = self._current_state()
+        mic = self._mic_level
+        if state == JarvisRGBState.LISTENING:
+            try:
+                mic = _read_mic_level(max_age_s=0.75)
+                self._mic_level = mic
+            except Exception:
+                mic = None
+        return self._wled_renderer.render(
+            state,
+            self._phase,
+            self._audio_level_smooth,
+            mic,
+            self._base_color,
+            self.config.global_brightness,
+            count,
+            time.monotonic(),
+            dt=1.0 / 60.0,
+            force=force,
+        )
 
     def set_state(self, state: JarvisRGBState) -> None:
         """Update the RGB state (thread-safe)."""
@@ -156,6 +393,8 @@ class RGBStateManager:
             self._last_verify = 0.0
             self._state_entered_at = time.monotonic()
             logger.debug("RGB state: %s", state.value)
+            # State changes are cross-faded by the WLED renderer.  Do not
+            # force an immediate frame here: that would skip the transition.
         print(f"[RGB-STATE] {previous.value.upper()} -> {state.value.upper()}", flush=True)
 
     def update_audio_level(self, level: float) -> None:
@@ -196,9 +435,21 @@ class RGBStateManager:
         self._phase += dt * self.config.animation_speed
         return self._phase
 
-    def _device_colors(self, device: RGBDevice, state: JarvisRGBState) -> list[RGBColor]:
-        """Compute per-LED colors for one device and state."""
-        count = device.total_leds
+    def _current_state(self) -> JarvisRGBState:
+        """Return the active effect state, including a running test effect."""
+        with self._state_lock:
+            if self._test_state is not None and time.monotonic() < self._test_until:
+                return self._test_state
+            self._test_state = None
+            return self._state
+
+    def _colors_for_count(self, count: int,
+                          state: JarvisRGBState) -> list[RGBColor]:
+        """Compute per-LED colors for an arbitrary LED count.
+
+        Both OpenRGB devices and the WLED strip use this one function with
+        their own LED count, so colors, phase, audio, and timing stay shared.
+        """
         if count <= 0:
             return []
         phase = self._phase
@@ -378,27 +629,74 @@ class RGBStateManager:
             colors.append(base.scaled(brightness / 100.0 * global_scale))
         return colors
 
-    def _apply_current_effect(self) -> None:
-        if not self._connected or not self._selected_devices:
-            return
+    def _device_colors(self, device: RGBDevice,
+                       state: JarvisRGBState) -> list[RGBColor]:
+        """Compute per-LED colors for one OpenRGB device."""
+        return self._colors_for_count(device.total_leds, state)
 
-        with self._state_lock:
-            if self._test_state is not None and time.monotonic() < self._test_until:
-                state = self._test_state
-            else:
-                self._test_state = None
-                state = self._state
+    def build_frame(self, led_count: int,
+                    state: Optional[JarvisRGBState] = None) -> list[RGBColor]:
+        """Build a frame for an arbitrary LED count with the shared engine.
 
-        # Advance the animation phase once per frame, not once per device.
+        This is the single entry point used for WLED and useful for tests and
+        diagnostics.  ``state`` defaults to the current state (including an
+        active 2-second test effect).
+        """
+        if state is None:
+            state = self._current_state()
+        return self._colors_for_count(int(led_count), state)
+
+    def _apply_current_effect(
+        self, *, publish_openrgb: bool = True
+    ) -> None:
+        state = self._current_state()
+
+        # Advance the animation phase once per tick, not once per device.
+        # The loop runs at up to 60 FPS so WLED can reach its configured
+        # cadence; OpenRGB writes separately at its existing ~30 FPS.
         self._advance_phase()
         alpha = 0.3
         self._audio_level_smooth = (
             alpha * self._audio_level + (1 - alpha) * self._audio_level_smooth
         )
 
+        # WLED uses its own effect profile, not the shared OpenRGB colors.
+        # The driver still decides when a frame is due and deduplicates it.
+        if self._wled is not None:
+            mic = self._mic_level
+            if state == JarvisRGBState.LISTENING:
+                try:
+                    mic = _read_mic_level(max_age_s=0.75)
+                    self._mic_level = mic
+                except Exception:
+                    mic = None
+            try:
+                self._wled.publish(
+                    lambda: self._wled_renderer.render(
+                        state,
+                        self._phase,
+                        self._audio_level_smooth,
+                        mic,
+                        self._base_color,
+                        self.config.global_brightness,
+                        self._wled.config.led_count,
+                        time.monotonic(),
+                        dt=1.0 / 60.0,
+                    )
+                )
+            except Exception as exc:
+                # WLED must never take down OpenRGB or the state machine.
+                self._last_error = f"WLED: {exc}"
+                logger.warning("WLED frame failed: %s", exc)
+
+        if not publish_openrgb:
+            return
+        if not (self._connected and self._selected_devices):
+            return
+
         for device in self._selected_devices:
             try:
-                colors = self._device_colors(device, state)
+                colors = self._colors_for_count(device.total_leds, state)
                 if colors:
                     self._last_colors[device.id] = colors
                     self._client.set_leds(device, colors, verify=False)
@@ -471,10 +769,16 @@ class RGBStateManager:
             return False
 
     def start(self) -> None:
-        """Start the background update loop."""
+        """Start the background update loop and the WLED output."""
         if self._thread is not None and self._thread.is_alive():
             return
         self._stop.clear()
+        if self._wled is not None:
+            try:
+                self._wled.start()
+            except Exception as exc:
+                self._wled_error = str(exc)
+                logger.warning("WLED start failed: %s", exc)
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
@@ -498,6 +802,12 @@ class RGBStateManager:
         ok = self._connect()
         if ok:
             self.set_devices(self.config.devices)
+        # WLED is independent: resync it even if OpenRGB did not reconnect.
+        if self._wled is not None:
+            try:
+                self._wled.reconnect()
+            except Exception as exc:
+                logger.warning("WLED reconnect failed: %s", exc)
         self._last_verify = 0.0
         self._write_status()
         logger.debug("RGB reconnect: %s (selected=%s)", ok, self.selected_device_names)
@@ -514,6 +824,11 @@ class RGBStateManager:
             pass
         self._connected = False
         self._selected_devices = []
+        if self._wled is not None:
+            try:
+                self._wled.stop()
+            except Exception as exc:
+                logger.debug("WLED stop failed: %s", exc)
         self._write_status()
         logger.debug("RGB state manager stopped")
 
@@ -523,22 +838,38 @@ class RGBStateManager:
     def _run_loop(self) -> None:
         self._running = True
         logger.debug("RGB state manager loop started")
-        if not self._connect():
-            logger.warning("RGB: initial connection failed, will retry")
+        if self.config.enabled:
+            if not self._connect():
+                logger.warning("RGB: initial connection failed, will retry")
+        else:
+            # WLED-only mode: OpenRGB is intentionally disabled, but the WLED
+            # output still runs from the shared state/phase/audio timebase.
+            self._connected = False
 
         last_retry = 0.0
         while not self._stop.is_set():
             now = time.monotonic()
-            if not self._connected and now - last_retry > 5.0:
+            if (self.config.enabled and not self._connected
+                    and now - last_retry > 5.0):
                 last_retry = now
                 self._connect()
 
-            if self._connected and now - self._last_update >= self._update_interval:
+            if (self._connected or self._wled is not None) and (
+                now - self._last_update >= self._update_interval
+            ):
+                publish_openrgb = (
+                    now - self._last_openrgb_update >= self._openrgb_interval
+                )
                 try:
-                    self._apply_current_effect()
+                    self._apply_current_effect(
+                        publish_openrgb=publish_openrgb
+                    )
                 except Exception as exc:
                     self._last_error = str(exc)
                     logger.debug("RGB update error: %s", exc)
+                finally:
+                    if publish_openrgb:
+                        self._last_openrgb_update = now
 
             if now - self._last_status_write >= 5.0:
                 self._last_status_write = now
@@ -565,9 +896,26 @@ class RGBStateManager:
             "devices": [d.name for d in self._selected_devices],
             "device_count": len(self._selected_devices),
             "base_color": base_color,
+            "phase": round(self._phase, 6),
             "audio_level": round(self._audio_level_smooth, 4),
             "last_error": self._last_error or self._client.last_error,
             "protocol_version": self._client.protocol_version,
+            "wled_enabled": self._wled_master_enabled,
+            "wled_power": self._wled_power,
+            "wled": (
+                self._wled.get_status()
+                if self._wled is not None
+                else {
+                    "enabled": False,
+                    "connected": False,
+                    "power_enabled": self._wled_power,
+                    "host": "",
+                    "port": 0,
+                    "led_count": 0,
+                    "last_error": self._wled_error or None,
+                }
+            ),
+            "wled_error": self._wled_error or None,
             "device_details": [
                 {
                     "id": d.id,
@@ -596,7 +944,7 @@ class RGBStateManager:
         The background loop applies it; this method returns immediately so
         it can be called from the GUI thread.
         """
-        if not self._connected:
+        if not self._connected and self._wled is None:
             return False
         test_state = state or self._state
         self._test_state = test_state

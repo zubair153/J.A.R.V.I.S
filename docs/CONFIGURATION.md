@@ -392,6 +392,45 @@ Get API key at [composio.dev](https://composio.dev)
 
 </details>
 
+## RGB and WLED
+
+Jarvis can drive selected OpenRGB devices (HyperX, ROCCAT, etc.) and a WLED
+LED strip from one RGB engine. The state, animation phase, audio RMS, and
+transitions are shared; OpenRGB keeps its original effect profile, while WLED
+uses WLED-only profiles (white/cyan thinking comets, dark idle breathing, red
+listening pulse, RMS-reactive speech, controlled red error scan) and receives
+DDP frames over UDP (default port 4048). The RGB loop runs at up to 60 FPS so
+WLED can target 60 FPS; OpenRGB writes stay at its existing ~30 FPS cadence.
+There is no per-frame HTTP and no Home Assistant frame transport.
+
+The **Settings → 🌈 WLED LED STRIP** page controls enable, strip power, host,
+port, LED count, FPS, segments, timeout and reconnect, with live toggles,
+connection test, status, Save/apply and Reset. Strip power off sends black to
+WLED only; master disable stops WLED output; invalid geometry blocks saving
+and is reported. `wled_power_enabled` is the power-switch config key. WLED can
+run with OpenRGB disabled (WLED-only mode); when OpenRGB is enabled its
+behavior is unchanged. See [RGB_WLED.md](RGB_WLED.md) for architecture, DDP
+format, recovery, performance and live-test steps.
+
+Minimal config:
+
+```json
+{
+  "rgb_enabled": true,
+  "rgb_devices": ["HyperX", "ROCCAT"],
+  "wled_enabled": true,
+  "wled_host": "192.168.1.50",
+  "wled_port": 4048,
+  "wled_led_count": 60,
+  "wled_segments": [],
+  "wled_power_enabled": true
+}
+```
+
+`wled_segments` entries are `[start, stop)` half-open ranges and must tile the
+strip; an empty array means one full-strip segment. Invalid WLED geometry
+disables only WLED and leaves OpenRGB running. WLED is disabled by default.
+
 ## Troubleshooting
 
 **Warmup passes but intent detection times out?** Warmup checks model loading with a small request, not a full intent decision. Intent detection has its own `intent_judge_timeout_sec` (6 seconds by default), separate from chat. A timeout does not necessarily mean your server is offline; the log shows the configured limit.

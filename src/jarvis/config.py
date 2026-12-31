@@ -2,7 +2,7 @@ import os
 import sys
 import json
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
 from dotenv import load_dotenv
@@ -145,6 +145,7 @@ class Settings:
     rgb_animation_speed: float
     rgb_audio_reaction: bool
     rgb_test_mode: bool
+    rgb_base_color: str
 
     # Voice Input & Audio
     voice_device: str | None
@@ -343,6 +344,19 @@ class Settings:
     small_position: str = "bottom_right"
     small_jarvis_corner: str = "bottom_right"
 
+    # WLED DDP output (optional; independent of OpenRGB).  Defaults disable
+    # WLED; the daemon and desktop config can enable it per installation.
+    wled_enabled: bool = False
+    wled_host: str = ""
+    wled_port: int = 4048
+    wled_led_count: int = 0
+    wled_segments: list = field(default_factory=list)
+    wled_fps: float = 20.0
+    wled_timeout_ms: int = 500
+    wled_connect_on_start: bool = True
+    wled_auto_reconnect: bool = True
+    wled_power_enabled: bool = True
+
 
 
 def is_voice_debug_enabled() -> bool:
@@ -515,6 +529,21 @@ def _ensure_list(value: Any) -> list[str]:
     if isinstance(value, str):
         return [v.strip() for v in value.split(",") if v.strip()]
     return [str(value)]
+
+
+def _ensure_wled_segments(value: Any) -> list:
+    """Return raw WLED segment entries without silently inventing geometry.
+
+    ``WLEDConfig.from_mapping`` validates coverage and raises on invalid
+    input; the daemon disables WLED (not OpenRGB) in that case.
+    """
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return value
+    return [value]
 
 
 def _expand_path(value: Any) -> Optional[str]:
@@ -705,6 +734,16 @@ def get_default_config() -> Dict[str, Any]:
         "rgb_audio_reaction": True,
         "rgb_test_mode": False,
         "rgb_base_color": "#ef4444",  # Default Crimson, synced to core theme
+        "wled_enabled": False,
+        "wled_host": "",
+        "wled_port": 4048,
+        "wled_led_count": 0,
+        "wled_segments": [],
+        "wled_fps": 20.0,
+        "wled_timeout_ms": 500,
+        "wled_connect_on_start": True,
+        "wled_auto_reconnect": True,
+        "wled_power_enabled": True,
         "ui_theme": "dark_amber",
         "ui_accent_color": "#f59e0b",
         "ui_core_theme": "classic_amber",
@@ -1208,6 +1247,21 @@ def load_settings() -> Settings:
         rgb_animation_speed=float(merged.get("rgb_animation_speed", 1.0)),
         rgb_audio_reaction=bool(merged.get("rgb_audio_reaction", True)),
         rgb_test_mode=bool(merged.get("rgb_test_mode", False)),
+        rgb_base_color=str(merged.get("rgb_base_color", "#ef4444")),
+        wled_enabled=bool(merged.get("wled_enabled", False)),
+        wled_host=str(merged.get("wled_host", "")),
+        wled_port=int(merged.get("wled_port", 4048)),
+        wled_led_count=int(merged.get("wled_led_count", 0)),
+        wled_segments=_ensure_wled_segments(merged.get("wled_segments") or []),
+        wled_fps=float(merged.get("wled_fps", 20.0)),
+        wled_timeout_ms=int(merged.get("wled_timeout_ms", 500)),
+        wled_connect_on_start=bool(
+            merged.get("wled_connect_on_start", True)
+        ),
+        wled_auto_reconnect=bool(merged.get("wled_auto_reconnect", True)),
+        wled_power_enabled=bool(
+            merged.get("wled_power_enabled", True)
+        ),
 
         # Voice Input & Audio
         voice_device=voice_device,

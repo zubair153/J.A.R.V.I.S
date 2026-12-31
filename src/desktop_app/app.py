@@ -3107,9 +3107,72 @@ class JarvisSystemTray:
                 return False
             return False
 
+        def wled_command(line: str) -> dict:
+            """Send a WLED control, or call the in-process manager directly.
+
+            Subprocess mode is fire-and-forget over stdin and reports
+            ``pending``; the daemon writes the status file immediately and the
+            settings page polls it.  Bundled mode returns the real status.
+            """
+            if process is not None and process.stdin is not None:
+                try:
+                    process.stdin.write(line + "\n")
+                    process.stdin.flush()
+                    return {"ok": True, "pending": True}
+                except Exception as exc:
+                    return {"ok": False, "error": str(exc)}
+            try:
+                from jarvis.daemon import _global_rgb_manager
+                manager = _global_rgb_manager
+                if manager is None:
+                    return {"ok": False, "error": "RGB/WLED is not available"}
+                if line.startswith("__RGB_WLED_ENABLE__:"):
+                    return manager.set_wled_enabled(line.endswith(":1"))
+                if line.startswith("__RGB_WLED_POWER__:"):
+                    return manager.set_wled_power(line.endswith(":1"))
+                if line == "__RGB_WLED_TEST__":
+                    return manager.test_wled()
+                if line == "__RGB_WLED_RECONNECT__":
+                    return manager.reconnect_wled()
+                if line.startswith("__RGB_WLED_APPLY__:"):
+                    import json as _json
+                    prefix = "__RGB_WLED_APPLY__:"
+                    values = _json.loads(line[len(prefix):])
+                    return manager.apply_wled_config(values)
+            except Exception as exc:
+                return {"ok": False, "error": str(exc)}
+            return {"ok": False, "error": "unknown WLED command"}
+
+        def wled_status():
+            if process is not None and process.stdin is not None:
+                # The settings page falls back to the daemon-written status
+                # file in subprocess mode.
+                return None
+            try:
+                from jarvis.daemon import _global_rgb_manager
+                manager = _global_rgb_manager
+                return manager.get_status() if manager is not None else None
+            except Exception:
+                return None
+
         return {
             "test_color": lambda hex_color: send(f"__RGB_TEST_COLOR__:{hex_color}"),
             "reconnect": lambda: send("__RGB_RECONNECT__"),
+            "set_wled_enabled": lambda enabled: wled_command(
+                "__RGB_WLED_ENABLE__:" + ("1" if enabled else "0")
+            ),
+            "set_wled_power": lambda enabled: wled_command(
+                "__RGB_WLED_POWER__:" + ("1" if enabled else "0")
+            ),
+            "test_wled": lambda: wled_command("__RGB_WLED_TEST__"),
+            "reconnect_wled": lambda: wled_command(
+                "__RGB_WLED_RECONNECT__"
+            ),
+            "apply_wled_config": lambda values: wled_command(
+                "__RGB_WLED_APPLY__:"
+                + json.dumps(values, separators=(",", ":"))
+            ),
+            "get_wled_status": wled_status,
         }
 
     def open_directory(self, directory_path: Path, directory_name: str) -> None:

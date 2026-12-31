@@ -255,7 +255,9 @@ class TestCategories:
         The 'mcps' category uses a custom page, not FIELD_METADATA, so it's excluded.
         """
         cats_with_fields = {fm.category for fm in FIELD_METADATA}
-        custom_page_categories = {"mcps"}
+        # 'mcps' and 'wled' use custom pages, not FIELD_METADATA, so they're
+        # excluded here; their controls are covered by TestWledSettingsPage.
+        custom_page_categories = {"mcps", "wled"}
         for key, label in CATEGORIES:
             if key in custom_page_categories:
                 continue
@@ -598,3 +600,351 @@ def test_input_labels_remain_available_without_numpy(tmp_path, monkeypatch, cons
                             text=True, encoding='utf-8', timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr
     assert 'passed with owned audio fakes' in result.stdout
+
+
+class TestWledSettingsPage:
+    """The dedicated WLED page must expose real controls and persist them."""
+
+    def _make_window(self, path, rgb_actions=None):
+        from desktop_app import settings_window as sw
+
+        path.write_text("{}", encoding="utf-8")
+        return sw.SettingsWindow(rgb_actions=rgb_actions or {})
+
+    def test_wled_page_defaults_and_controls(self, settings_config_path):
+        window = self._make_window(settings_config_path)
+        try:
+            labels = [window._sidebar.item(i).text() for i in range(window._sidebar.count())]
+            assert "🌈 WLED LED STRIP" in labels
+            widgets = window._wled_widgets
+            assert widgets["wled_enabled"].isChecked() is False
+            assert widgets["wled_power_enabled"].isChecked() is True
+            assert widgets["wled_host"].text() == ""
+            assert widgets["wled_port"].value() == 4048
+            assert widgets["wled_led_count"].value() == 0
+            assert widgets["wled_fps"].value() == 20
+            assert widgets["wled_segments_text"].text() == ""
+            assert widgets["wled_timeout_ms"].value() == 500
+            assert widgets["wled_connect_on_start"].isChecked() is True
+            assert widgets["wled_auto_reconnect"].isChecked() is True
+        finally:
+            window.close()
+
+    def test_wled_save_persists_values_and_applies_live(
+        self, settings_config_path, monkeypatch
+    ):
+        from desktop_app import settings_window as sw
+
+        calls = {}
+
+        def apply(values):
+            calls["apply"] = values
+            return {"ok": True, "status": {}}
+
+        def set_enabled(enabled):
+            calls["enabled"] = enabled
+            return {"ok": True}
+
+        monkeypatch.setattr(sw.QMessageBox, "information", lambda *a, **k: None)
+        monkeypatch.setattr(sw.QMessageBox, "warning", lambda *a, **k: None)
+        window = self._make_window(settings_config_path, {
+            "apply_wled_config": apply,
+            "set_wled_enabled": set_enabled,
+        })
+        try:
+            widgets = window._wled_widgets
+            widgets["wled_enabled"].setChecked(True)
+            widgets["wled_power_enabled"].setChecked(False)
+            widgets["wled_host"].setText("192.168.1.50")
+            widgets["wled_port"].setValue(4049)
+            widgets["wled_led_count"].setValue(120)
+            widgets["wled_fps"].setValue(60)
+            widgets["wled_segments_text"].setText("0-120")
+            widgets["wled_timeout_ms"].setValue(750)
+            widgets["wled_auto_reconnect"].setChecked(False)
+            window._on_save()
+
+            saved = json.loads(settings_config_path.read_text(encoding="utf-8"))
+            assert saved["wled_enabled"] is True
+            assert saved["wled_power_enabled"] is False
+            assert saved["wled_host"] == "192.168.1.50"
+            assert saved["wled_port"] == 4049
+            assert saved["wled_led_count"] == 120
+            assert saved["wled_fps"] == 60.0
+            assert saved["wled_segments"] == [{"start": 0, "stop": 120}]
+            assert saved["wled_timeout_ms"] == 750
+            assert saved["wled_auto_reconnect"] is False
+            assert calls["enabled"] is True
+            assert calls["apply"]["wled_host"] == "192.168.1.50"
+            assert calls["apply"]["wled_segments"] == [{"start": 0, "stop": 120}]
+            assert calls["apply"]["wled_led_count"] == 120
+        finally:
+            window.close()
+
+    def test_wled_invalid_segments_block_save(
+        self, settings_config_path, monkeypatch
+    ):
+        from desktop_app import settings_window as sw
+
+        warnings = []
+        applied = []
+
+        monkeypatch.setattr(
+            sw.QMessageBox, "warning",
+            lambda *a, **k: warnings.append(a),
+        )
+        monkeypatch.setattr(
+            sw.QMessageBox, "information",
+            lambda *a, **k: pytest.fail("save should be blocked"),
+        )
+        window = self._make_window(settings_config_path, {
+            "apply_wled_config": lambda values: applied.append(values)
+            or {"ok": True},
+            "set_wled_enabled": lambda enabled: {"ok": True},
+        })
+        try:
+            window._wled_widgets["wled_host"].setText("192.168.1.50")
+            # Enable the master switch so geometry is validated; a disabled
+            # WLED config intentionally tolerates placeholder geometry.
+            window._wled_widgets["wled_enabled"].setChecked(True)
+            # Gap between segments: invalid geometry.
+            window._wled_widgets["wled_segments_text"].setText("0-10,15-20")
+            window._on_save()
+            assert warnings, "expected a WLED geometry validation warning"
+            assert applied == []
+            saved = json.loads(settings_config_path.read_text(encoding="utf-8"))
+            assert "wled_host" not in saved
+        finally:
+            window.close()
+
+    def test_wled_reset_restores_defaults_without_saving(
+        self, settings_config_path, monkeypatch
+    ):
+        from desktop_app import settings_window as sw
+
+        monkeypatch.setattr(
+            sw.QMessageBox, "question",
+            lambda *a, **k: sw.QMessageBox.StandardButton.Yes,
+        )
+        monkeypatch.setattr(
+            sw.QMessageBox, "information",
+            lambda *a, **k: None,
+        )
+        window = self._make_window(settings_config_path, {})
+        try:
+            widgets = window._wled_widgets
+            widgets["wled_enabled"].setChecked(True)
+            widgets["wled_host"].setText("192.168.1.50")
+            widgets["wled_led_count"].setValue(120)
+            window._on_reset()
+            assert widgets["wled_enabled"].isChecked() is False
+            assert widgets["wled_host"].text() == ""
+            assert widgets["wled_led_count"].value() == 0
+            assert window._merged["wled_enabled"] is False
+            # Reset is staged, exactly like the generated fields: config.json
+            # is only written by Save.
+            assert json.loads(settings_config_path.read_text(encoding="utf-8")) == {}
+        finally:
+            window.close()
+
+    def test_wled_live_toggle_failure_reverts(self, settings_config_path):
+        from desktop_app import settings_window as sw
+
+        monkeypatch_ok = {}
+        window = self._make_window(settings_config_path, {
+            "set_wled_enabled": lambda enabled: {
+                "ok": False, "error": "WLED not configured",
+            },
+            "set_wled_power": lambda enabled: {
+                "ok": False, "error": "WLED not configured",
+            },
+        })
+        try:
+            widgets = window._wled_widgets
+            widgets["wled_enabled"].setChecked(True)
+            assert widgets["wled_enabled"].isChecked() is False
+            assert window._merged["wled_enabled"] is False
+            assert "Could not apply WLED master toggle" in (
+                window._wled_test_status.text()
+            )
+
+            widgets["wled_power_enabled"].setChecked(False)
+            assert widgets["wled_power_enabled"].isChecked() is True
+            assert window._merged["wled_power_enabled"] is True
+            assert "Could not apply WLED power toggle" in (
+                window._wled_test_status.text()
+            )
+        finally:
+            window.close()
+
+    def test_wled_status_refresh_uses_live_action(
+        self, settings_config_path
+    ):
+        from desktop_app import settings_window as sw
+
+        status = {
+            "wled_enabled": True,
+            "wled_power": True,
+            "wled": {
+                "enabled": True,
+                "connected": True,
+                "host": "192.0.2.10",
+                "port": 4048,
+                "led_count": 120,
+                "fps": 59.0,
+                "configured_fps": 60.0,
+                "last_error": None,
+                "test_active": False,
+                "auto_reconnect": True,
+            },
+        }
+        monkeypatch_info = []
+        window = self._make_window(settings_config_path, {
+            "get_wled_status": lambda: {"ok": True, "status": status},
+        })
+        try:
+            # Silence the modal-free info path if anything triggers it.
+            original = sw.QMessageBox.information
+            sw.QMessageBox.information = lambda *a, **k: monkeypatch_info.append(a)
+            try:
+                window._refresh_wled_status()
+            finally:
+                sw.QMessageBox.information = original
+            text = window._wled_status.text()
+            assert "connected" in text
+            assert "192.0.2.10" in text
+            assert "120 LEDs" in text
+            assert "59 FPS" in text
+            assert "target 60" in text
+        finally:
+            window.close()
+
+    def test_wled_status_falls_back_to_status_file(
+        self, settings_config_path, monkeypatch, tmp_path
+    ):
+        from desktop_app import settings_window as sw
+
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+        status_path = tmp_path / "jarvis" / "rgb_status.json"
+        status_path.parent.mkdir(parents=True, exist_ok=True)
+        status_payload = {
+            "wled_enabled": True,
+            "wled_power": True,
+            "wled": {
+                "enabled": True,
+                "connected": False,
+                "power_enabled": True,
+                "host": "127.0.0.1",
+                "port": 4048,
+                "led_count": 8,
+                "last_error": "connection refused",
+            },
+        }
+        status_path.write_text(json.dumps(status_payload), encoding="utf-8")
+
+        window = self._make_window(settings_config_path, {
+            "get_wled_status": lambda: None,
+        })
+        try:
+            window._refresh_wled_status()
+            text = window._wled_status.text()
+            assert "disconnected" in text
+            assert "connection refused" in text
+
+            # Strip power off is reported independently of connectivity.
+            status_payload["wled_power"] = False
+            status_payload["wled"]["power_enabled"] = False
+            status_path.write_text(json.dumps(status_payload), encoding="utf-8")
+            window._refresh_wled_status()
+            assert "strip power is off" in window._wled_status.text()
+        finally:
+            window.close()
+
+    def test_wled_segment_parse_and_format_round_trip(self):
+        from desktop_app import settings_window as sw
+
+        window = sw.SettingsWindow()
+        try:
+            parsed = window._parse_wled_segments("0-10,10-20")
+            assert parsed == [
+                {"start": 0, "stop": 10},
+                {"start": 10, "stop": 20},
+            ]
+            assert window._format_wled_segments(parsed) == "0-10,10-20"
+            with pytest.raises(ValueError):
+                window._parse_wled_segments("10-0")
+            with pytest.raises(ValueError):
+                window._parse_wled_segments("abc")
+        finally:
+            window.close()
+
+    def test_wled_save_preserves_unmanaged_keys(
+        self, settings_config_path, monkeypatch
+    ):
+        from desktop_app import settings_window as sw
+
+        settings_config_path.write_text(json.dumps({
+            "future_setting": {"notes": "keep me"},
+            "mcps": {"local-test": {"command": "test-local-server"}},
+        }), encoding="utf-8")
+        monkeypatch.setattr(sw.QMessageBox, "information", lambda *a, **k: None)
+        monkeypatch.setattr(sw.QMessageBox, "warning", lambda *a, **k: None)
+        window = sw.SettingsWindow(rgb_actions={
+            "apply_wled_config": lambda values: {"ok": True},
+        })
+        try:
+            window._wled_widgets["wled_host"].setText("192.168.1.77")
+            window._wled_widgets["wled_led_count"].setValue(64)
+            window._on_save()
+            saved = json.loads(settings_config_path.read_text(encoding="utf-8"))
+            assert saved["future_setting"] == {"notes": "keep me"}
+            assert saved["mcps"] == {"local-test": {"command": "test-local-server"}}
+            assert saved["wled_host"] == "192.168.1.77"
+            assert saved["wled_led_count"] == 64
+        finally:
+            window.close()
+
+    def test_wled_settings_persist_after_reopen(
+        self, settings_config_path, monkeypatch
+    ):
+        from desktop_app import settings_window as sw
+
+        monkeypatch.setattr(sw.QMessageBox, "information", lambda *a, **k: None)
+        monkeypatch.setattr(sw.QMessageBox, "warning", lambda *a, **k: None)
+        window = sw.SettingsWindow(rgb_actions={
+            "apply_wled_config": lambda values: {"ok": True},
+        })
+        try:
+            widgets = window._wled_widgets
+            widgets["wled_enabled"].setChecked(True)
+            widgets["wled_host"].setText("192.168.1.88")
+            widgets["wled_port"].setValue(4050)
+            widgets["wled_led_count"].setValue(96)
+            widgets["wled_fps"].setValue(45)
+            widgets["wled_segments_text"].setText("0-48,48-96")
+            window._on_save()
+        finally:
+            window.close()
+
+        # Reopen exactly like a fresh process: values must come from config.json,
+        # not from stale memory, and the WLED page must render them.
+        reopened = sw.SettingsWindow(rgb_actions={})
+        try:
+            widgets = reopened._wled_widgets
+            assert widgets["wled_enabled"].isChecked() is True
+            assert widgets["wled_host"].text() == "192.168.1.88"
+            assert widgets["wled_port"].value() == 4050
+            assert widgets["wled_led_count"].value() == 96
+            assert widgets["wled_fps"].value() == 45
+            assert widgets["wled_segments_text"].text() == "0-48,48-96"
+            saved = json.loads(settings_config_path.read_text(encoding="utf-8"))
+            assert saved["wled_host"] == "192.168.1.88"
+            assert saved["wled_port"] == 4050
+            assert saved["wled_led_count"] == 96
+            assert saved["wled_fps"] == 45.0
+            assert saved["wled_segments"] == [
+                {"start": 0, "stop": 48},
+                {"start": 48, "stop": 96},
+            ]
+        finally:
+            reopened.close()

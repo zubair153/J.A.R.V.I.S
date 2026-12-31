@@ -21,6 +21,13 @@ from .rgb_state_manager import (
     RGBStateManager,
 )
 from .audio_visualizer import RGBAudioVisualizer
+from .wled_driver import (
+    DDP_DEFAULT_PORT,
+    WLEDConfig,
+    WLEDDriver,
+    WLEDSegment,
+    encode_ddp_frame,
+)
 from .rgb_effects import (
     EFFECT_ERROR,
     EFFECT_IDLE,
@@ -44,6 +51,11 @@ __all__ = [
     "RGBEffectConfig",
     "RGBStateManager",
     "RGBAudioVisualizer",
+    "WLEDConfig",
+    "WLEDDriver",
+    "WLEDSegment",
+    "encode_ddp_frame",
+    "DDP_DEFAULT_PORT",
     "EffectDefinition",
     "get_effect_for_state",
     "EFFECT_ERROR",

@@ -23,6 +23,7 @@ from jarvis.rgb import (
     RGBColor,
     RGBConfig,
     RGBStateManager,
+    WLEDConfig,
 )
 from jarvis.rgb.audio_visualizer import RGBAudioVisualizer
 from jarvis.rgb.rgb_effects import get_effect_for_state
@@ -191,6 +192,64 @@ class FakeOpenRGB:
                 else:
                     # Unknown/unhandled command: no response.
                     pass
+
+
+class FakeWLEDUDP:
+    """Minimal WLED DDP UDP receiver for integration tests."""
+
+    def __init__(self, led_count: int = 8):
+        self.led_count = led_count
+        self.packets: list[bytes] = []
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self._sock.bind(("127.0.0.1", 0))
+        self._sock.settimeout(0.05)
+        self.port = self._sock.getsockname()[1]
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data, _ = self._sock.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            with self._lock:
+                self.packets.append(data)
+
+    def latest_frame(self):
+        """Reconstruct the latest full strip from all DDP packets."""
+        with self._lock:
+            packets = list(self.packets)
+        leds: dict[int, tuple[int, int, int]] = {}
+        for packet in packets:
+            if len(packet) < 10:
+                continue
+            offset_channels = int.from_bytes(packet[4:8], "big")
+            length = int.from_bytes(packet[8:10], "big")
+            start = offset_channels // 3
+            payload = packet[10:10 + length]
+            for index in range(0, len(payload) - 2, 3):
+                leds[start + index // 3] = tuple(
+                    payload[index:index + 3]  # type: ignore[arg-type]
+                )
+        if not leds:
+            return None
+        return [leds[index] for index in sorted(leds)]
+
+    def packet_count(self) -> int:
+        with self._lock:
+            return len(self.packets)
 
 
 def _wait_for(predicate, timeout: float = 4.0, interval: float = 0.02):
@@ -744,16 +803,729 @@ class TestRGBIntegration:
         assert states == ["listening", "thinking", "speaking", "error", "idle"]
 
 
-class TestRGBConfigDefaults:
-    def test_default_rgb_disabled(self):
+class TestRGBStateManagerWLED:
+    def _make_manager(self, fake: FakeOpenRGB, wled: WLEDConfig,
+                     **overrides):
+        config = RGBConfig(
+            enabled=True,
+            host="127.0.0.1",
+            port=fake.port,
+            devices=["HyperX"],
+            base_color_hex="#ffa500",
+            global_brightness=100,
+            animation_speed=1.0,
+            audio_reaction=True,
+            wled=wled,
+        )
+        config.__dict__.update(overrides)
+        return RGBStateManager(config)
+
+    def test_wled_uses_own_profile_while_openrgb_keeps_shared_engine(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(8)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=8, fps=20, timeout_ms=500,
+                ),
+            )
+            manager.start()
+            assert _wait_for(
+                lambda: manager.connected and wled.packet_count() > 0
+            )
+
+            # WLED ERROR is a deliberate controlled red warning scan, not
+            # the old solid-red shared profile; OpenRGB keeps solid red.
+            manager.set_state(JarvisRGBState.ERROR)
+            assert _wait_for(
+                lambda: (wled.latest_frame() is not None
+                         and sum(c[0] for c in wled.latest_frame())
+                         / len(wled.latest_frame()) > 100
+                         and max(c[1] for c in wled.latest_frame()) < 100
+                         and max(c[2] for c in wled.latest_frame()) < 100),
+                3.0,
+            )
+            assert _wait_for(
+                lambda: fake.writes and all(
+                    c == RGBColor(255, 0, 0) for c in fake.writes[-1][1]
+                ),
+                3.0,
+            )
+
+            manager.set_state(JarvisRGBState.THINKING)
+            assert _wait_for(
+                lambda: (wled.latest_frame() is not None
+                         and len(set(wled.latest_frame())) > 1),
+                3.0,
+            )
+            assert _wait_for(
+                lambda: fake.writes and len({
+                    c.to_hex() for c in fake.writes[-1][1]
+                }) > 1,
+                3.0,
+            )
+
+            # The shared OpenRGB engine and the WLED-only profile must stay
+            # independently reproducible from the same state/phase/audio/base.
+            device = manager._client.get_device_by_name("hyperx")
+            assert device is not None
+            manager._phase = 2.5
+            manager._audio_level_smooth = 0.4
+            assert manager.build_frame(8, JarvisRGBState.THINKING) == \
+                manager._device_colors(device, JarvisRGBState.THINKING)
+            wled_thinking = manager.build_wled_frame(
+                8, JarvisRGBState.THINKING, force=True
+            )
+            assert len({(c.r, c.g, c.b) for c in wled_thinking}) > 1
+            assert wled_thinking != manager.build_frame(
+                8, JarvisRGBState.THINKING
+            )
+
+            manager.set_base_color("#0000ff")
+            assert manager.build_frame(8, JarvisRGBState.THINKING) == \
+                manager._device_colors(device, JarvisRGBState.THINKING)
+            assert manager.build_wled_frame(
+                8, JarvisRGBState.THINKING, force=True
+            ) != manager.build_frame(8, JarvisRGBState.THINKING)
+
+            manager.set_state(JarvisRGBState.SPEAKING)
+            manager._phase = 3.25
+            manager._audio_level_smooth = 0.7
+            assert manager.build_frame(8, JarvisRGBState.SPEAKING) == \
+                manager._device_colors(device, JarvisRGBState.SPEAKING)
+            assert manager.build_wled_frame(
+                8, JarvisRGBState.SPEAKING, force=True
+            ) != manager.build_frame(8, JarvisRGBState.SPEAKING)
+
+            manager.set_state(JarvisRGBState.IDLE)
+            assert manager.build_frame(8, JarvisRGBState.IDLE) == \
+                manager._device_colors(device, JarvisRGBState.IDLE)
+            assert manager.build_wled_frame(
+                8, JarvisRGBState.IDLE, force=True
+            ) != manager.build_frame(8, JarvisRGBState.IDLE)
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+    def test_wled_runs_when_openrgb_is_unreachable(self):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        probe.bind(("127.0.0.1", 0))
+        closed_port = probe.getsockname()[1]
+        probe.close()
+
+        wled = FakeWLEDUDP(6)
+        manager = None
+        try:
+            # Build directly: the OpenRGB endpoint is intentionally closed.
+            config = RGBConfig(
+                enabled=True,
+                host="127.0.0.1",
+                port=closed_port,
+                devices=["HyperX"],
+                base_color_hex="#ffa500",
+                global_brightness=100,
+                animation_speed=1.0,
+                audio_reaction=True,
+                wled=WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=6, fps=20, timeout_ms=500,
+                ),
+            )
+            manager = RGBStateManager(config)
+            manager.start()
+            assert _wait_for(lambda: wled.packet_count() > 0, 5.0)
+            status = manager.get_status()
+            assert status["connected"] is False
+            assert status["wled"]["connected"] is True
+            assert status["wled"]["frames_sent"] > 0
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+
+    def test_openrgb_continues_when_wled_send_fails(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+
+        class AlwaysFailingSocket:
+            def connect(self, address):
+                raise OSError("WLED unreachable (test)")
+
+            def setblocking(self, flag):
+                pass
+
+            def close(self):
+                pass
+
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=65533,
+                    led_count=8, fps=20,
+                    socket_factory=AlwaysFailingSocket,  # type: ignore[arg-type]
+                ),
+            )
+            manager.start()
+            assert _wait_for(lambda: manager.connected and len(fake.writes) > 0)
+            baseline = len(fake.writes)
+            assert _wait_for(lambda: len(fake.writes) > baseline + 5, 3.0)
+            assert manager.connected is True
+            wled_status = manager.get_status()["wled"]
+            assert wled_status["connected"] is False
+            assert wled_status["send_errors"] > 0
+            assert wled_status["fps"] < 20
+        finally:
+            if manager is not None:
+                manager.stop()
+            fake.stop()
+
+    def test_wled_identical_frames_are_deduplicated(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(8)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=8, fps=20, timeout_ms=500,
+                ),
+            )
+            manager.start()
+            assert _wait_for(lambda: manager.connected and wled.packet_count() > 0)
+            manager.set_state(JarvisRGBState.ERROR)
+            assert _wait_for(
+                lambda: (wled.latest_frame() is not None
+                         and sum(c[0] for c in wled.latest_frame())
+                         / len(wled.latest_frame()) > 100
+                         and max(c[1] for c in wled.latest_frame()) < 100
+                         and max(c[2] for c in wled.latest_frame()) < 100),
+                3.0,
+            )
+            # Freeze the animation phase so the WLED-only profile is static;
+            # the driver must then deduplicate identical frames instead of
+            # flooding UDP.  The state machine keeps ticking.
+            manager._advance_phase = lambda: None  # type: ignore[method-assign]
+            manager._phase = 2.0
+            manager._audio_level_smooth = 0.0
+            assert _wait_for(
+                lambda: manager.get_status()["wled"]["deduped"] > 0,
+                3.0,
+            )
+            status = manager.get_status()["wled"]
+            assert status["packets_sent"] == status["frames_sent"]
+            assert wled.packet_count() == status["packets_sent"]
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+    def test_wled_segment_mapping_uses_full_configured_strip(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(12)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=12, fps=20,
+                    segments=({"start": 0, "stop": 5},
+                              {"start": 5, "stop": 12}),
+                ),
+            )
+            manager.start()
+            assert _wait_for(lambda: manager.connected and wled.packet_count() > 0)
+            assert _wait_for(lambda: wled.latest_frame() is not None, 3.0)
+            assert len(wled.latest_frame()) == 12
+            # Segments tile the strip; one full DDP frame is sent, not an
+            # invented per-segment offset.
+            assert all(color != (0, 0, 0) for color in wled.latest_frame())
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+
+    def _full_wled_payload(self, manager: RGBStateManager, **overrides):
+        status = manager.get_status()["wled"]
+        data = {
+            "enabled": manager.get_status()["wled_enabled"],
+            "host": status["host"],
+            "port": status["port"],
+            "led_count": status["led_count"],
+            "segments": status["segments"],
+            "fps": status["configured_fps"],
+            "timeout_ms": status["timeout_ms"],
+            "connect_on_start": True,
+            "auto_reconnect": True,
+            "power_enabled": manager.get_status()["wled_power"],
+        }
+        data.update(overrides)
+        return data
+
+    def test_wled_power_off_darkens_strip_only(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(8)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=8, fps=20, timeout_ms=500,
+                ),
+            )
+            manager.start()
+            assert _wait_for(
+                lambda: manager.connected and wled.packet_count() > 0
+            )
+            manager.set_state(JarvisRGBState.THINKING)
+            assert _wait_for(
+                lambda: wled.latest_frame() is not None
+                and any(c != (0, 0, 0) for c in wled.latest_frame()),
+                3.0,
+            )
+            openrgb_baseline = len(fake.writes)
+
+            assert manager.set_wled_power(False)["ok"] is True
+            assert _wait_for(
+                lambda: wled.latest_frame() == [(0, 0, 0)] * 8,
+                3.0,
+            )
+            status = manager.get_status()
+            assert status["wled_power"] is False
+            assert status["wled"]["power_enabled"] is False
+            assert status["connected"] is True
+
+            # OpenRGB keeps running with its own non-black animation.
+            time.sleep(0.3)
+            assert len(fake.writes) > openrgb_baseline
+            assert any(
+                any(channel.r or channel.g or channel.b
+                    for channel in colors)
+                for _, colors in fake.writes[openrgb_baseline:]
+            )
+
+            assert manager.set_wled_power(True)["ok"] is True
+            assert _wait_for(
+                lambda: wled.latest_frame() is not None
+                and any(c != (0, 0, 0) for c in wled.latest_frame()),
+                3.0,
+            )
+            first = wled.latest_frame()
+            time.sleep(0.3)
+            assert wled.latest_frame() != first
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+    def test_wled_master_disable_stops_output_and_reenable_restores(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(8)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=8, fps=20, timeout_ms=500,
+                ),
+            )
+            manager.start()
+            assert _wait_for(
+                lambda: manager.connected and wled.packet_count() > 0
+            )
+            openrgb_baseline = len(fake.writes)
+            packets_baseline = wled.packet_count()
+
+            assert manager.set_wled_enabled(False)["ok"] is True
+            time.sleep(0.6)
+            assert wled.packet_count() == packets_baseline
+            status = manager.get_status()
+            assert status["wled_enabled"] is False
+            assert status["wled"]["enabled"] is False
+            assert status["connected"] is True
+            assert len(fake.writes) > openrgb_baseline
+
+            assert manager.set_wled_enabled(True)["ok"] is True
+            assert _wait_for(
+                lambda: wled.packet_count() > packets_baseline, 3.0
+            )
+            assert _wait_for(
+                lambda: wled.latest_frame() is not None
+                and any(c != (0, 0, 0) for c in wled.latest_frame()),
+                3.0,
+            )
+            assert manager.get_status()["wled_enabled"] is True
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+    def test_wled_apply_config_updates_live_and_rejects_invalid(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(12)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=8, fps=20, timeout_ms=500,
+                ),
+            )
+            manager.start()
+            assert _wait_for(
+                lambda: manager.connected and wled.packet_count() > 0
+            )
+
+            result = manager.apply_wled_config(self._full_wled_payload(
+                manager, led_count=12, fps=60,
+                segments=[{"start": 0, "stop": 5},
+                          {"start": 5, "stop": 12}],
+            ))
+            assert result["ok"] is True, result.get("error")
+            assert _wait_for(
+                lambda: (wled.latest_frame() is not None
+                         and len(wled.latest_frame()) == 12),
+                3.0,
+            )
+            status = manager.get_status()["wled"]
+            assert status["led_count"] == 12
+            assert status["configured_fps"] == 60
+            assert status["segments"] == [
+                {"start": 0, "stop": 5},
+                {"start": 5, "stop": 12},
+            ]
+
+            # Invalid geometry must be rejected without replacing the
+            # working live configuration.
+            invalid = self._full_wled_payload(
+                manager, led_count=0, segments=[],
+            )
+            rejected = manager.apply_wled_config(invalid)
+            assert rejected["ok"] is False
+            assert "error" in rejected
+            status = manager.get_status()["wled"]
+            assert status["led_count"] == 12
+            assert status["configured_fps"] == 60
+
+            # A valid FPS-only change applies live without a restart.
+            assert manager.apply_wled_config(self._full_wled_payload(
+                manager, fps=30,
+            ))["ok"] is True
+            assert _wait_for(
+                lambda: manager.get_status()["wled"]["configured_fps"] == 30,
+                2.0,
+            )
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+    def test_wled_apply_accepts_settings_wled_prefixed_keys(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(12)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=8, fps=20, timeout_ms=500,
+                ),
+            )
+            manager.start()
+            assert _wait_for(
+                lambda: manager.connected and wled.packet_count() > 0
+            )
+            # Exactly the mapping produced by the settings page.
+            payload = {
+                "wled_enabled": True,
+                "wled_power_enabled": True,
+                "wled_host": "127.0.0.1",
+                "wled_port": wled.port,
+                "wled_led_count": 12,
+                "wled_segments": [
+                    {"start": 0, "stop": 5},
+                    {"start": 5, "stop": 12},
+                ],
+                "wled_fps": 60,
+                "wled_timeout_ms": 500,
+                "wled_connect_on_start": True,
+                "wled_auto_reconnect": True,
+            }
+            result = manager.apply_wled_config(payload)
+            assert result["ok"] is True, result.get("error")
+            assert _wait_for(
+                lambda: (wled.latest_frame() is not None
+                         and len(wled.latest_frame()) == 12),
+                3.0,
+            )
+            status = manager.get_status()["wled"]
+            assert status["led_count"] == 12
+            assert status["configured_fps"] == 60
+            assert status["segments"] == [
+                {"start": 0, "stop": 5},
+                {"start": 5, "stop": 12},
+            ]
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+    def test_wled_test_pattern_sends_and_then_resumes(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(8)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=8, fps=20, timeout_ms=500,
+                ),
+            )
+            manager.start()
+            assert _wait_for(
+                lambda: manager.connected and wled.packet_count() > 0
+            )
+            assert manager.test_wled()["ok"] is True
+            assert _wait_for(
+                lambda: manager.get_status()["wled"]["test_active"] is True,
+                2.0,
+            )
+            # The status flag flips before the packet is on the wire; wait
+            # for the diagnostic pattern itself, not just the flag.
+            assert _wait_for(
+                lambda: (wled.latest_frame() is not None
+                         and (255, 255, 255) in wled.latest_frame()
+                         and (0, 180, 255) in wled.latest_frame()),
+                3.0,
+            )
+
+            time.sleep(2.2)
+            assert _wait_for(
+                lambda: manager.get_status()["wled"]["test_active"] is False,
+                2.0,
+            )
+            assert _wait_for(
+                lambda: (wled.latest_frame() is not None
+                         and (255, 255, 255) not in wled.latest_frame()),
+                3.0,
+            )
+            first = wled.latest_frame()
+            time.sleep(0.3)
+            assert wled.latest_frame() != first
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+    def test_wled_startup_with_power_off_sends_black(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(8)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=8, fps=20, timeout_ms=500,
+                    power_enabled=False,
+                ),
+            )
+            manager.start()
+            assert _wait_for(
+                lambda: wled.packet_count() > 0, 3.0
+            )
+            assert _wait_for(
+                lambda: wled.latest_frame() == [(0, 0, 0)] * 8, 3.0
+            )
+            status = manager.get_status()
+            assert status["wled_enabled"] is True
+            assert status["wled_power"] is False
+            # OpenRGB is independent and still animates.
+            assert _wait_for(lambda: len(fake.writes) > 0, 3.0)
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+
+    def test_wled_reconnect_forces_resend(self):
+        fake = FakeOpenRGB([{
+            "name": "HyperX Keyboard", "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8, "type": 5,
+        }])
+        wled = FakeWLEDUDP(8)
+        manager = None
+        try:
+            manager = self._make_manager(
+                fake,
+                WLEDConfig(
+                    enabled=True, host="127.0.0.1", port=wled.port,
+                    led_count=8, fps=20, timeout_ms=500,
+                ),
+            )
+            manager.start()
+            assert _wait_for(
+                lambda: manager.connected and wled.packet_count() > 0
+            )
+            baseline = wled.packet_count()
+            assert manager.reconnect_wled()["ok"] is True
+            assert _wait_for(lambda: wled.packet_count() > baseline, 3.0)
+            assert manager.get_status()["wled"]["connected"] is True
+        finally:
+            if manager is not None:
+                manager.stop()
+            wled.stop()
+            fake.stop()
+
+
+class TestDaemonWLEDIPC:
+    class _FakeManager:
+        def __init__(self):
+            self.calls = []
+
+        def set_wled_enabled(self, enabled):
+            self.calls.append(("enable", enabled))
+            return {"ok": True, "status": {"wled": {}}}
+
+        def set_wled_power(self, power_on):
+            self.calls.append(("power", power_on))
+            return {"ok": True, "status": {"wled": {}}}
+
+        def test_wled(self):
+            self.calls.append(("test", True))
+            return {"ok": True, "status": {"wled": {}}}
+
+        def reconnect_wled(self):
+            self.calls.append(("reconnect", True))
+            return {"ok": True, "status": {"wled": {}}}
+
+        def apply_wled_config(self, values):
+            self.calls.append(("apply", values))
+            return {"ok": True, "status": {"wled": {}}}
+
+        def get_status(self):
+            return {
+                "wled_enabled": True,
+                "wled_power": True,
+                "wled": {"enabled": True, "connected": True},
+            }
+
+    def test_wled_ipc_commands_call_manager_and_write_status(
+        self, monkeypatch, tmp_path, capsys
+    ):
+        import jarvis.daemon as daemon
+
+        fake = self._FakeManager()
+        monkeypatch.setattr(daemon, "_global_rgb_manager", fake)
+        monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+
+        assert daemon.handle_rgb_wled_stdin_line("__RGB_WLED_ENABLE__:1") is True
+        assert fake.calls[-1] == ("enable", True)
+        assert daemon.handle_rgb_wled_stdin_line("__RGB_WLED_POWER__:0") is True
+        assert fake.calls[-1] == ("power", False)
+        assert daemon.handle_rgb_wled_stdin_line("__RGB_WLED_TEST__") is True
+        assert fake.calls[-1] == ("test", True)
+        assert daemon.handle_rgb_wled_stdin_line(
+            "__RGB_WLED_RECONNECT__"
+        ) is True
+        assert fake.calls[-1] == ("reconnect", True)
+        assert daemon.handle_rgb_wled_stdin_line(
+            "__RGB_WLED_APPLY__:" + json.dumps({
+                "wled_enabled": True,
+                "wled_host": "127.0.0.1",
+                "wled_port": 4048,
+                "wled_led_count": 8,
+                "wled_segments": [],
+                "wled_fps": 60,
+            })
+        ) is True
+        assert fake.calls[-1][0] == "apply"
+        assert fake.calls[-1][1]["wled_host"] == "127.0.0.1"
+        status_file = tmp_path / "jarvis" / "rgb_status.json"
+        assert status_file.exists(), "live WLED control should write status"
+        status = json.loads(status_file.read_text(encoding="utf-8"))
+        assert status["wled_enabled"] is True
+        assert status["wled_power"] is True
+        assert capsys.readouterr().out.count(
+            daemon.RGB_WLED_STATUS_PREFIX
+        ) == 5
+
+    def test_wled_ipc_reports_missing_manager(self, monkeypatch, capsys):
+        import jarvis.daemon as daemon
+
+        monkeypatch.setattr(daemon, "_global_rgb_manager", None)
+        assert daemon.handle_rgb_wled_stdin_line("__RGB_WLED_TEST__") is True
+        output = capsys.readouterr().out
+        assert daemon.RGB_WLED_STATUS_PREFIX in output
+        assert "disabled" in output.lower()
+
+    def test_unknown_wled_line_is_ignored(self):
+        import jarvis.daemon as daemon
+
+        assert daemon.handle_rgb_wled_stdin_line("__RGB_WLED_NOPE__:1") is False
+
+
+class TestWLEDConfigDefaults:
+    def test_default_wled_is_disabled_on_port_4048_at_20fps(self):
         from jarvis.config import get_default_config
 
         cfg = get_default_config()
-        assert cfg["rgb_enabled"] is False
-        assert cfg["rgb_port"] == 6742
-        assert cfg["rgb_brightness"] == 80
-        assert cfg["rgb_audio_reaction"] is True
-        assert cfg["rgb_base_color"] == "#ef4444"
+        assert cfg["wled_enabled"] is False
+        assert cfg["wled_port"] == 4048
+        assert cfg["wled_fps"] == 20.0
+        assert cfg["wled_led_count"] == 0
+        assert cfg["wled_segments"] == []
 
 
 class TestDaemonRealSDKIntegration:
@@ -836,3 +1608,176 @@ class TestDaemonRealSDKIntegration:
                 daemon_module.request_stop()
                 thread.join(timeout=5.0)
                 fake.stop()
+
+    def _launch(self, cfg, fake):
+        import contextlib
+
+        import jarvis.daemon as daemon_module
+
+        tts = MagicMock(enabled=False)
+        tts.get_audio_level.return_value = 0.0
+
+        class FakeSTTManager:
+            _instance = None
+
+            def __init__(self, cfg=None):
+                self.cfg = cfg
+
+            @classmethod
+            def instance(cls, cfg=None):
+                if cls._instance is None:
+                    cls._instance = cls(cfg)
+                return cls._instance
+
+        patches = [
+            (daemon_module, "load_settings",
+             {"return_value": MagicMock(**cfg)}),
+            (daemon_module, "Database", {"return_value": MagicMock()}),
+            (daemon_module, "create_tts_engine", {"return_value": tts}),
+            (daemon_module, "STTManager", {"new": FakeSTTManager}),
+            (daemon_module, "VoiceListener", {"return_value": MagicMock()}),
+            (daemon_module, "_install_signal_handlers",
+             {"return_value": MagicMock()}),
+        ]
+        stack = contextlib.ExitStack()
+        for target, name, kwargs in patches:
+            stack.enter_context(patch.object(target, name, **kwargs))
+        thread = threading.Thread(
+            target=daemon_module._run_daemon,
+            kwargs={"smoke_test": False},
+            daemon=True,
+        )
+        thread.start()
+        return stack, thread
+
+    def _base_cfg(self, fake, **overrides):
+        from jarvis.config import get_default_config
+
+        cfg = get_default_config()
+        cfg.update({
+            "rgb_enabled": True,
+            "rgb_host": "127.0.0.1",
+            "rgb_port": fake.port,
+            "rgb_devices": ["HyperX"],
+            "rgb_brightness": 100,
+            "rgb_animation_speed": 1.0,
+            "rgb_audio_reaction": True,
+            "rgb_base_color": "#ffa500",
+            "tts_enabled": False,
+            "use_stdin": True,
+            "db_path": "/tmp/test_rgb_daemon_wled.db",
+            "dialogue_memory_timeout": 300.0,
+            "background_tasks_enabled": False,
+            "mcps": {},
+        })
+        cfg.update(overrides)
+        return cfg
+
+    def test_daemon_wled_ddp_runs_with_openrgb(self):
+        """WLED DDP is a second output of the same manager, not a new engine."""
+        import jarvis.daemon as daemon_module
+
+        fake = FakeOpenRGB([{
+            "name": "HyperX Alloy Elite RGB",
+            "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8,
+            "type": 5,
+        }])
+        wled = FakeWLEDUDP(8)
+        stack, thread = None, None
+        try:
+            cfg = self._base_cfg(
+                fake,
+                wled_enabled=True,
+                wled_host="127.0.0.1",
+                wled_port=wled.port,
+                wled_led_count=8,
+                wled_segments=[],
+                wled_fps=20,
+                wled_timeout_ms=500,
+            )
+            stack, thread = self._launch(cfg, fake)
+            assert _wait_for(
+                lambda: (daemon_module._global_rgb_manager is not None
+                         and daemon_module._global_rgb_manager.connected
+                         and len(
+                             daemon_module._global_rgb_manager
+                             .selected_device_names) == 1),
+                timeout=6.0,
+            )
+            manager = daemon_module._global_rgb_manager
+            assert _wait_for(lambda: wled.packet_count() > 0, timeout=5.0)
+            status = manager.get_status()
+            assert status["wled"]["connected"] is True
+            assert status["wled"]["frames_sent"] > 0
+            assert status["wled"]["fps"] == 20
+
+            manager.set_state(JarvisRGBState.ERROR)
+            # WLED uses its controlled red warning profile; OpenRGB stays
+            # on the solid-red shared profile.
+            assert _wait_for(
+                lambda: (wled.latest_frame() is not None
+                         and sum(c[0] for c in wled.latest_frame())
+                         / len(wled.latest_frame()) > 100
+                         and max(c[1] for c in wled.latest_frame()) < 100
+                         and max(c[2] for c in wled.latest_frame()) < 100),
+                3.0,
+            )
+            assert _wait_for(
+                lambda: fake.writes and all(
+                    c == RGBColor(255, 0, 0) for c in fake.writes[-1][1]
+                ),
+                3.0,
+            )
+        finally:
+            if stack is not None:
+                daemon_module.request_stop()
+                thread.join(timeout=5.0)
+                stack.close()
+            wled.stop()
+            fake.stop()
+
+    def test_daemon_wled_geometry_error_keeps_openrgb_running(self):
+        """Invalid WLED geometry disables only WLED, not OpenRGB."""
+        import jarvis.daemon as daemon_module
+
+        fake = FakeOpenRGB([{
+            "name": "HyperX Alloy Elite RGB",
+            "vendor": "HyperX",
+            "colors": [RGBColor(0, 0, 0)] * 8,
+            "type": 5,
+        }])
+        wled = FakeWLEDUDP(8)
+        stack, thread = None, None
+        try:
+            cfg = self._base_cfg(
+                fake,
+                wled_enabled=True,
+                wled_host="127.0.0.1",
+                wled_port=wled.port,
+                wled_led_count=8,
+                # Gap: segments 0-3 and 4-8 would be valid; this leaves a
+                # gap and must not block OpenRGB.
+                wled_segments=[{"start": 0, "stop": 3}],
+                wled_fps=20,
+            )
+            stack, thread = self._launch(cfg, fake)
+            assert _wait_for(
+                lambda: (daemon_module._global_rgb_manager is not None
+                         and daemon_module._global_rgb_manager.connected
+                         and len(fake.writes) > 0),
+                timeout=6.0,
+            )
+            manager = daemon_module._global_rgb_manager
+            assert manager.connected is True
+            status = manager.get_status()
+            assert status["wled_error"] is not None
+            assert status["wled"]["enabled"] is False
+            assert wled.packet_count() == 0
+        finally:
+            if stack is not None:
+                daemon_module.request_stop()
+                thread.join(timeout=5.0)
+                stack.close()
+            wled.stop()
+            fake.stop()

@@ -920,6 +920,123 @@ def handle_rgb_reconnect_stdin_line(line: str) -> bool:
     return True
 
 
+RGB_WLED_ENABLE_PREFIX = "__RGB_WLED_ENABLE__:"
+RGB_WLED_POWER_PREFIX = "__RGB_WLED_POWER__:"
+RGB_WLED_TEST_PREFIX = "__RGB_WLED_TEST__"
+RGB_WLED_RECONNECT_PREFIX = "__RGB_WLED_RECONNECT__"
+RGB_WLED_APPLY_PREFIX = "__RGB_WLED_APPLY__:"
+RGB_WLED_STATUS_PREFIX = "__RGB_WLED_STATUS__:"
+
+
+def _write_rgb_manager_status() -> None:
+    """Write the current RGB/WLED status file after a live control."""
+    if _global_rgb_manager is None:
+        return
+    try:
+        from jarvis.rgb.status import write_status
+
+        write_status(_global_rgb_manager.get_status())
+    except Exception as exc:
+        debug_log(f"could not write RGB/WLED status: {exc}", "rgb")
+
+
+def _reply_wled(result: dict) -> None:
+    print(f"{RGB_WLED_STATUS_PREFIX}{json.dumps(result)}", flush=True)
+
+
+def _wled_enabled_arg(line: str) -> bool:
+    value = line[len(RGB_WLED_ENABLE_PREFIX):].strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
+def _wled_power_arg(line: str) -> bool:
+    value = line[len(RGB_WLED_POWER_PREFIX):].strip().lower()
+    return value in {"1", "true", "yes", "on"}
+
+
+def handle_rgb_wled_stdin_line(line: str) -> bool:
+    """Handle live WLED master/power/test/reconnect/apply commands.
+
+    These commands let the settings window change WLED output without
+    restarting Jarvis or OpenRGB.  Each handler writes the status file
+    immediately so the GUI can show the real result.
+    """
+    if line.startswith(RGB_WLED_ENABLE_PREFIX):
+        if _global_rgb_manager is None:
+            print(f"{RGB_WLED_STATUS_PREFIX}"
+                  f"{{\"ok\": false, \"error\": \"RGB/WLED disabled\"}}",
+                  flush=True)
+            return True
+        try:
+            result = _global_rgb_manager.set_wled_enabled(
+                _wled_enabled_arg(line)
+            )
+            _write_rgb_manager_status()
+            _reply_wled(result)
+        except Exception as exc:
+            _reply_wled({"ok": False, "error": str(exc)})
+        return True
+    if line.startswith(RGB_WLED_POWER_PREFIX):
+        if _global_rgb_manager is None:
+            print(f"{RGB_WLED_STATUS_PREFIX}"
+                  f"{{\"ok\": false, \"error\": \"RGB/WLED disabled\"}}",
+                  flush=True)
+            return True
+        try:
+            result = _global_rgb_manager.set_wled_power(
+                _wled_power_arg(line)
+            )
+            _write_rgb_manager_status()
+            _reply_wled(result)
+        except Exception as exc:
+            _reply_wled({"ok": False, "error": str(exc)})
+        return True
+    if line == RGB_WLED_TEST_PREFIX:
+        if _global_rgb_manager is None:
+            print(f"{RGB_WLED_STATUS_PREFIX}"
+                  f"{{\"ok\": false, \"error\": \"RGB/WLED disabled\"}}",
+                  flush=True)
+            return True
+        try:
+            result = _global_rgb_manager.test_wled()
+            _write_rgb_manager_status()
+            _reply_wled(result)
+        except Exception as exc:
+            _reply_wled({"ok": False, "error": str(exc)})
+        return True
+    if line == RGB_WLED_RECONNECT_PREFIX:
+        if _global_rgb_manager is None:
+            print(f"{RGB_WLED_STATUS_PREFIX}"
+                  f"{{\"ok\": false, \"error\": \"RGB/WLED disabled\"}}",
+                  flush=True)
+            return True
+        try:
+            result = _global_rgb_manager.reconnect_wled()
+            _write_rgb_manager_status()
+            _reply_wled(result)
+        except Exception as exc:
+            _reply_wled({"ok": False, "error": str(exc)})
+        return True
+    if line.startswith(RGB_WLED_APPLY_PREFIX):
+        if _global_rgb_manager is None:
+            print(f"{RGB_WLED_STATUS_PREFIX}"
+                  f"{{\"ok\": false, \"error\": \"RGB/WLED disabled\"}}",
+                  flush=True)
+            return True
+        raw = line[len(RGB_WLED_APPLY_PREFIX):].strip()
+        try:
+            values = json.loads(raw) if raw else {}
+            if not isinstance(values, dict):
+                raise ValueError("WLED settings payload must be a JSON object")
+            result = _global_rgb_manager.apply_wled_config(values)
+            _write_rgb_manager_status()
+            _reply_wled(result)
+        except Exception as exc:
+            _reply_wled({"ok": False, "error": str(exc)})
+        return True
+    return False
+
+
 def _write_rgb_disabled_status(error: str | None = None) -> None:
     """Write a disabled/error status so the GUI never shows stale data."""
     try:
@@ -992,23 +1109,110 @@ def _install_rgb_tts_callbacks() -> None:
         debug_log(f"RGB TTS audio callback setup failed: {exc}", "rgb")
 
 
-def _start_rgb_components(cfg, theme_name: str, base_color: str) -> bool:
+def _cfg_bool(cfg, key: str, default: bool = False) -> bool:
+    """Read a boolean config value without treating MagicMocks as True."""
+    value = cfg.get(key) if isinstance(cfg, dict) else getattr(cfg, key, default)
+    return value if isinstance(value, bool) else default
+
+
+def _cfg_str(cfg, key: str, default: str = "") -> str:
+    value = cfg.get(key) if isinstance(cfg, dict) else getattr(cfg, key, default)
+    return value if isinstance(value, str) else default
+
+
+def _cfg_int(cfg, key: str, default: int = 0) -> int:
+    value = cfg.get(key) if isinstance(cfg, dict) else getattr(cfg, key, default)
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _cfg_float(cfg, key: str, default: float = 0.0) -> float:
+    value = cfg.get(key) if isinstance(cfg, dict) else getattr(cfg, key, default)
+    if isinstance(value, bool):
+        return default
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return default
+    return default
+
+
+def _cfg_segments(cfg, key: str) -> list:
+    value = cfg.get(key) if isinstance(cfg, dict) else getattr(cfg, key, [])
+    if value is None:
+        return []
+    if isinstance(value, dict):
+        return [value]
+    if isinstance(value, list):
+        return value
+    return []
+
+
+def _start_rgb_components(cfg, theme_name: str, base_color: str,
+                          *, openrgb_enabled: bool = True) -> bool:
     """Create, start and wire the RGB manager/visualizer for cfg.
 
-    The OpenRGB server must already be ready before this is called. Returns
-    False and writes an error status if manager/visualizer startup fails.
+    The OpenRGB server must already be ready when ``openrgb_enabled`` is true.
+    Returns False and writes an error status if manager/visualizer startup
+    fails. WLED is an independent output: a WLED config/geometry error
+    disables only WLED and leaves OpenRGB running. With
+    ``openrgb_enabled=False`` this runs WLED-only (no OpenRGB server/SDK).
     """
     global _global_rgb_manager, _rgb_audio_visualizer, _pending_rgb_color
     try:
-        from jarvis.rgb import RGBAudioVisualizer, RGBConfig, RGBStateManager
+        from jarvis.rgb import (
+            RGBAudioVisualizer,
+            RGBConfig,
+            RGBStateManager,
+            WLEDConfig,
+        )
 
         device_fragments = list(getattr(cfg, "rgb_devices", []) or [])
         if not device_fragments:
             device_fragments = ["HyperX", "ROCCAT"]
 
+        wled_config = None
+        wled_error = ""
+        if _cfg_bool(cfg, "wled_enabled", False):
+            try:
+                wled_config = WLEDConfig.from_mapping({
+                    "enabled": True,
+                    "host": _cfg_str(cfg, "wled_host", ""),
+                    "port": _cfg_int(cfg, "wled_port", 4048),
+                    "led_count": _cfg_int(cfg, "wled_led_count", 0),
+                    "segments": _cfg_segments(cfg, "wled_segments"),
+                    "fps": _cfg_float(cfg, "wled_fps", 20.0),
+                    "timeout_ms": _cfg_int(cfg, "wled_timeout_ms", 500),
+                    "connect_on_start": _cfg_bool(
+                        cfg, "wled_connect_on_start", True
+                    ),
+                    "auto_reconnect": _cfg_bool(
+                        cfg, "wled_auto_reconnect", True
+                    ),
+                    "power_enabled": _cfg_bool(
+                        cfg, "wled_power_enabled", True
+                    ),
+                })
+            except Exception as exc:
+                wled_error = str(exc)
+                wled_config = WLEDConfig(enabled=False)
+
         _global_rgb_manager = RGBStateManager(
             RGBConfig(
-                enabled=True,
+                enabled=bool(openrgb_enabled),
                 host=getattr(cfg, "rgb_host", "127.0.0.1"),
                 port=int(getattr(cfg, "rgb_port", 6742)),
                 devices=device_fragments,
@@ -1017,6 +1221,8 @@ def _start_rgb_components(cfg, theme_name: str, base_color: str) -> bool:
                 animation_speed=float(getattr(cfg, "rgb_animation_speed", 1.0)),
                 audio_reaction=bool(getattr(cfg, "rgb_audio_reaction", True)),
                 test_mode=bool(getattr(cfg, "rgb_test_mode", False)),
+                wled=wled_config,
+                wled_config_error=wled_error,
             )
         )
         _global_rgb_manager.start()
@@ -1042,11 +1248,37 @@ def _start_rgb_components(cfg, theme_name: str, base_color: str) -> bool:
             audio_provider=_tts_audio_level,
         )
         _rgb_audio_visualizer.start()
-        print(
-            f"🎨 OpenRGB RGB integration started "
-            f"(theme {theme_name}, base {base_color})",
-            flush=True,
-        )
+        if openrgb_enabled:
+            print(
+                f"🎨 OpenRGB RGB integration started "
+                f"(theme {theme_name}, base {base_color})",
+                flush=True,
+            )
+            debug_log("OpenRGB RGB integration started", "rgb")
+        else:
+            print(
+                f"🌈 WLED-only RGB output started "
+                f"(theme {theme_name}, base {base_color})",
+                flush=True,
+            )
+            debug_log("WLED-only RGB output started", "rgb")
+        if wled_config is not None and wled_config.enabled:
+            print(
+                f"🌈 WLED DDP enabled "
+                f"({wled_config.host}:{wled_config.port}, "
+                f"{wled_config.led_count} LEDs, "
+                f"{wled_config.fps:.0f} FPS)",
+                flush=True,
+            )
+            debug_log(
+                f"WLED DDP enabled "
+                f"({wled_config.host}:{wled_config.port}, "
+                f"{wled_config.led_count} LEDs)",
+                "rgb",
+            )
+        elif wled_error:
+            print(f"⚠️ WLED DDP disabled: {wled_error}", flush=True)
+            debug_log(f"WLED DDP disabled: {wled_error}", "rgb")
         debug_log("OpenRGB RGB integration started", "rgb")
         return True
     except Exception as exc:
@@ -1054,11 +1286,11 @@ def _start_rgb_components(cfg, theme_name: str, base_color: str) -> bool:
         _rgb_audio_visualizer = None
         _write_rgb_unavailable_status(f"RGB init failed: {exc}", base_color)
         print(
-            f"  ⚠️ OpenRGB RGB unavailable: "
+            f"  ⚠️ RGB/WLED unavailable: "
             f"{type(exc).__name__}: {exc}",
             flush=True,
         )
-        debug_log(f"OpenRGB RGB init failed: {exc}", "rgb")
+        debug_log(f"RGB/WLED init failed: {exc}", "rgb")
         return False
 
 
@@ -1865,14 +2097,9 @@ def _run_daemon(smoke_test: bool = False) -> None:
         from jarvis.core_themes import core_hex, resolve_core_theme
 
         rgb_enabled = bool(getattr(cfg, "rgb_enabled", False))
-        if rgb_enabled:
-            from jarvis.rgb.openrgb_lifecycle import OpenRGBServerManager
-
-            # Default to the two target devices when no fragments are set.
-            # The GUI/advanced config can override this with name fragments.
-            device_fragments = list(getattr(cfg, "rgb_devices", []) or [])
-            if not device_fragments:
-                device_fragments = ["HyperX", "ROCCAT"]
+        wled_enabled = bool(getattr(cfg, "wled_enabled", False))
+        if rgb_enabled or wled_enabled:
+            from jarvis.core_themes import core_hex, resolve_core_theme
 
             theme_name = resolve_core_theme(
                 getattr(cfg, "ui_core_theme", None)
@@ -1881,29 +2108,68 @@ def _run_daemon(smoke_test: bool = False) -> None:
             )
             base_color = core_hex(theme_name)
 
-            # Wait for an existing or newly started OpenRGB server before
-            # creating the SDK manager. The wait is bounded and never blocks
-            # the GUI thread: the daemon runs outside the Qt event loop.
-            _openrgb_server_manager = OpenRGBServerManager(
-                host=getattr(cfg, "rgb_host", "127.0.0.1"),
-                port=int(getattr(cfg, "rgb_port", 6742)),
-            )
-            server_status = _openrgb_server_manager.ensure_running()
-            if not server_status.ready:
-                _global_rgb_manager = None
-                _rgb_audio_visualizer = None
-                _write_rgb_unavailable_status(server_status.message, base_color)
+            if rgb_enabled:
+                from jarvis.rgb.openrgb_lifecycle import OpenRGBServerManager
+
+                # Wait for an existing or newly started OpenRGB server before
+                # creating the SDK manager. The wait is bounded and never
+                # blocks the GUI thread: the daemon runs outside the Qt event
+                # loop.
+                _openrgb_server_manager = OpenRGBServerManager(
+                    host=getattr(cfg, "rgb_host", "127.0.0.1"),
+                    port=int(getattr(cfg, "rgb_port", 6742)),
+                )
+                server_status = _openrgb_server_manager.ensure_running()
+                if not server_status.ready:
+                    if wled_enabled:
+                        # OpenRGB is unavailable, but WLED is an independent
+                        # output: run WLED-only instead of dropping both.
+                        _start_rgb_components(
+                            cfg, theme_name, base_color,
+                            openrgb_enabled=False,
+                        )
+                        print(
+                            "🌈 WLED-only RGB output started "
+                            f"(OpenRGB unavailable: {server_status.message})",
+                            flush=True,
+                        )
+                        debug_log(
+                            "WLED-only output started; OpenRGB unavailable: "
+                            f"{server_status.message}",
+                            "rgb",
+                        )
+                    else:
+                        _global_rgb_manager = None
+                        _rgb_audio_visualizer = None
+                        _write_rgb_unavailable_status(
+                            server_status.message, base_color
+                        )
+                        print(
+                            f"  ⚠️ OpenRGB server unavailable: "
+                            f"{server_status.message}",
+                            flush=True,
+                        )
+                        debug_log(
+                            f"OpenRGB server unavailable: "
+                            f"{server_status.message}",
+                            "rgb",
+                        )
+                elif not _start_rgb_components(
+                    cfg, theme_name, base_color, openrgb_enabled=True
+                ):
+                    # _start_rgb_components wrote the error status.
+                    pass
+            else:
+                # WLED-only setup: do not start or require the OpenRGB
+                # server/SDK. The shared manager still runs the WLED output.
+                _start_rgb_components(
+                    cfg, theme_name, base_color, openrgb_enabled=False
+                )
                 print(
-                    f"  ⚠️ OpenRGB server unavailable: {server_status.message}",
+                    "🌈 WLED-only RGB output started (OpenRGB disabled)",
                     flush=True,
                 )
-                debug_log(
-                    f"OpenRGB server unavailable: {server_status.message}",
-                    "rgb",
-                )
-            elif not _start_rgb_components(cfg, theme_name, base_color):
-                # _start_rgb_components wrote the error status.
-                pass
+                debug_log("WLED-only output started (OpenRGB disabled)", "rgb")
         else:
             _global_rgb_manager = None
             _rgb_audio_visualizer = None
@@ -1913,9 +2179,12 @@ def _run_daemon(smoke_test: bool = False) -> None:
     except Exception as exc:
         _global_rgb_manager = None
         _rgb_audio_visualizer = None
-        _write_rgb_unavailable_status(f"RGB init failed: {exc}")
-        print(f"  ⚠️ OpenRGB RGB unavailable: {type(exc).__name__}: {exc}", flush=True)
-        debug_log(f"OpenRGB RGB init failed: {exc}", "rgb")
+        _write_rgb_unavailable_status(f"RGB/WLED init failed: {exc}")
+        print(
+            f"  ⚠️ RGB/WLED unavailable: {type(exc).__name__}: {exc}",
+            flush=True,
+        )
+        debug_log(f"RGB/WLED init failed: {exc}", "rgb")
 
     # --- OpenRGB TTS audio integration (after RGB init) ---
     if _rgb_audio_visualizer is not None and _global_rgb_manager is not None:
@@ -2122,6 +2391,8 @@ def _run_daemon(smoke_test: bool = False) -> None:
                 if handle_rgb_test_color_stdin_line(stripped):
                     continue
                 if handle_rgb_reconnect_stdin_line(stripped):
+                    continue
+                if handle_rgb_wled_stdin_line(stripped):
                     continue
                 if handle_chat_cancel_stdin_line(stripped):
                     continue
