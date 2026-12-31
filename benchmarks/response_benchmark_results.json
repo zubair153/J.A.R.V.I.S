@@ -1,0 +1,88 @@
+{
+  "description": "Deterministic follow-up latency, measured with the routing/context path only. LLM and tool execution are mocked; the fake chat sleeps 150 ms so an accidental fallback is visible in both latency and chat_calls. No hardware or network model is involved.",
+  "before": {
+    "commit": "ac913bd4e418bfadbf96250c048b222f6a7bf296",
+    "cases": [
+      {
+        "case": "2+2 -> mal zwanzig",
+        "target_turn": "Und jetzt mal zwanzig",
+        "median_ms": 161.44,
+        "chat_calls": 1,
+        "reply": "LLM fallback reply."
+      },
+      {
+        "case": "488 -> Zieh davon 10 ab",
+        "target_turn": "Zieh davon 10 ab",
+        "median_ms": 161.42,
+        "chat_calls": 1,
+        "reply": "LLM fallback reply."
+      },
+      {
+        "case": "4 -> Was ist das Ergebnis?",
+        "target_turn": "Was ist das Ergebnis?",
+        "median_ms": 158.04,
+        "chat_calls": 1,
+        "reply": "LLM fallback reply."
+      },
+      {
+        "case": "Firefox -> Und jetzt YouTube",
+        "target_turn": "Und jetzt YouTube",
+        "median_ms": 156.76,
+        "chat_calls": 1,
+        "reply": "LLM fallback reply."
+      },
+      {
+        "case": "Smalltalk: Mir geht es gut",
+        "target_turn": "Mir geht es gut",
+        "median_ms": 0.62,
+        "chat_calls": 0,
+        "reply": "Gut zu hören. Und dir?"
+      }
+    ]
+  },
+  "after": {
+    "description": "Task changes: arithmetic continuation for tens/compound numbers, verb forms, result questions and same-operation-with-new-number; browser follow-up routing; deterministic failure reporting; memory read/write resilience.",
+    "cases": [
+      {
+        "case": "2+2 -> mal zwanzig",
+        "target_turn": "Und jetzt mal zwanzig",
+        "median_ms": 0.73,
+        "chat_calls": 0,
+        "reply": "4 * 20 ist 80."
+      },
+      {
+        "case": "488 -> Zieh davon 10 ab",
+        "target_turn": "Zieh davon 10 ab",
+        "median_ms": 0.37,
+        "chat_calls": 0,
+        "reply": "488 - 10 ist 478."
+      },
+      {
+        "case": "4 -> Was ist das Ergebnis?",
+        "target_turn": "Was ist das Ergebnis?",
+        "median_ms": 0.43,
+        "chat_calls": 0,
+        "reply": "Das Ergebnis von 2 + 2 ist 4."
+      },
+      {
+        "case": "Firefox -> Und jetzt YouTube",
+        "target_turn": "Und jetzt YouTube",
+        "median_ms": 0.27,
+        "chat_calls": 0,
+        "reply": "Browser geöffnet."
+      },
+      {
+        "case": "Smalltalk: Mir geht es gut",
+        "target_turn": "Mir geht es gut",
+        "median_ms": 0.35,
+        "chat_calls": 0,
+        "reply": "Gut zu hören. Und dir?"
+      }
+    ]
+  },
+  "notes": [
+    "The old baseline is the pushed prior commit; the new numbers are the task changes with the same harness and mocked chat latency.",
+    "Latency includes Python import-free per-call routing/context work in the test process, not model load or hardware playback.",
+    "The old cases that previously fell through to the LLM now return deterministically; the smalltalk control was already deterministic and remains so."
+  ]
+}

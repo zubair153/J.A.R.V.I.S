@@ -27,7 +27,7 @@ DEFAULT_CONFIDENCE_THRESHOLD = 0.55
 # The resolver may propose them, but the engine must still apply the normal
 # safety/confirmation path; these are flagged for the caller.
 HIGH_RISK_TOOLS = frozenset({
-    "setVolume", "setLight", "launchApp", "timer", "openApp",
+    "setVolume", "setLight", "launchApp", "openBrowserUrl", "timer", "openApp",
 })
 
 

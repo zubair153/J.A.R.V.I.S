@@ -11,7 +11,9 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
+from urllib.parse import urlparse
 from typing import Any, Dict, Optional
 
 import psutil
@@ -33,6 +35,24 @@ _APPS = {
     "nautilus": "nautilus",
     "calc": "gnome-calculator",
     "vlc": "vlc",
+}
+
+
+_SITE_URLS = {
+    "youtube": "https://www.youtube.com",
+    "youtube.com": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "github": "https://github.com",
+    "reddit": "https://www.reddit.com",
+    "linkedin": "https://www.linkedin.com",
+    "instagram": "https://www.instagram.com",
+    "facebook": "https://www.facebook.com",
+    "netflix": "https://www.netflix.com",
+    "amazon": "https://www.amazon.com",
+    "stackoverflow": "https://stackoverflow.com",
+    "steam": "https://store.steampowered.com",
+    "spotify": "https://open.spotify.com",
 }
 
 
@@ -324,6 +344,115 @@ class LaunchAppTool(Tool):
             message = (f"Could not start {requested}: {exc}" if lang == "en"
                        else f"{requested} konnte nicht gestartet werden: {exc}")
             return ToolExecutionResult(success=False, reply_text=None, error_message=message)
+
+
+class OpenBrowserUrlTool(Tool):
+    """Open an http/https URL in the default or a known browser."""
+
+    @property
+    def name(self) -> str:
+        return "openBrowserUrl"
+
+    @property
+    def description(self) -> str:
+        return (
+            "Open a website in the browser. Use for known sites such as YouTube "
+            "or for a full http/https URL. Does not fetch or read page content."
+        )
+
+    @property
+    def inputSchema(self) -> Dict[str, Any]:
+        return {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Website name (e.g. 'YouTube') or full http/https URL.",
+                }
+            },
+            "required": ["url"],
+        }
+
+    def run(self, args: Optional[Dict[str, Any]], context: ToolContext) -> ToolExecutionResult:
+        raw = str((args or {}).get("url") or "").strip()
+        if not raw:
+            return ToolExecutionResult(
+                False, None,
+                error_message="No URL or website name provided.",
+            )
+        folded = raw.casefold().strip(" .")
+        if re.match(r"^https?://", folded):
+            candidate = raw
+        elif folded.startswith("www."):
+            candidate = "https://" + folded
+        else:
+            # Reject non-HTTP schemes and ambiguous colon syntax such as
+            # javascript:/file: while allowing host:port (localhost:8080).
+            head = folded.split("/", 1)[0]
+            if ":" in head and not re.match(
+                r"^[^/:\s]+:\d{1,5}(?:$|[/?])", folded
+            ):
+                return ToolExecutionResult(
+                    False, None,
+                    error_message="Only http/https URLs are supported.",
+                )
+            if re.match(r"^[a-z][a-z0-9+.-]*://", folded):
+                return ToolExecutionResult(
+                    False, None,
+                    error_message="Only http/https URLs are supported.",
+                )
+            key = folded.split("/", 1)[0].split("?")[0].strip(".")
+            candidate = _SITE_URLS.get(key) or _SITE_URLS.get(
+                key.split("/")[0]
+            ) or ("https://" + folded)
+        parsed = urlparse(candidate)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return ToolExecutionResult(
+                False, None,
+                error_message="Only http/https URLs with a host are supported.",
+            )
+
+        if sys.platform == "darwin":
+            commands = [["open", candidate]]
+        elif os.name == "nt":
+            commands = []  # handled by os.startfile below
+        else:
+            commands = [
+                ["xdg-open", candidate],
+                ["firefox", candidate],
+                ["brave", candidate],
+                ["google-chrome", candidate],
+                ["chromium", candidate],
+            ]
+        last_error: Optional[Exception] = None
+        if os.name == "nt":
+            try:
+                os.startfile(candidate)  # type: ignore[attr-defined]
+                return ToolExecutionResult(
+                    True,
+                    reply_text=f"Opened {candidate} in the default application.",
+                )
+            except OSError as exc:
+                last_error = exc
+        for command in commands:
+            if not shutil.which(command[0]):
+                continue
+            try:
+                subprocess.Popen(
+                    command,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return ToolExecutionResult(
+                    True,
+                    reply_text=f"Opened {candidate} in the browser.",
+                )
+            except OSError as exc:
+                last_error = exc
+        message = (f"No browser could be started for {candidate}."
+                   if last_error is None else f"No browser could be started: {last_error}")
+        return ToolExecutionResult(False, None, error_message=message)
 
 
 class SetVolumeTool(Tool):

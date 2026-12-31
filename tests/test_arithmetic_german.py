@@ -76,11 +76,16 @@ def test_arithmetic_continuation_uses_last_result():
     assert reply == "488 - 6 ist 482."
 
 
-def test_arithmetic_continuation_requires_cue_and_rejects_new_expression():
-    last = {"expression": "2 + 3", "value": 5.0}
-    assert arithmetic_continuation("minus sechs", last) is None
-    # A cue-prefixed complete expression is a new calculation, not an
-    # operand appended to the previous result.
+def test_arithmetic_continuation_handles_bare_operands_and_rejects_new_expressions():
+    last = {"expression": "2 + 3", "value": 5.0, "operator": "+"}
+    # A bare leading operator is a contextual follow-up, not a new expression.
+    assert arithmetic_continuation("minus sechs", last) == (
+        "5 - 6", -1.0, "5 - 6 ist -1."
+    )
+    assert arithmetic_continuation("minus sechs", None) is None
+    # A complete expression (optionally cue-prefixed) is a new calculation,
+    # not an operand appended to the previous result.
+    assert arithmetic_continuation("2 + 2", last) is None
     assert arithmetic_continuation("Und jetzt 2 + 2", last) is None
     assert strip_continuation_cue("Und jetzt 2 + 2") == "2 + 2"
 
@@ -131,6 +136,49 @@ def test_engine_continues_last_calculation(monkeypatch, mock_config):
     )
     assert "4" in third
     assert "490" not in third
+
+
+def test_engine_arithmetic_followup_sequence(monkeypatch, mock_config):
+    memory = DialogueMemory()
+    steps = [
+        ("2 + 2", "4"),
+        ("Und jetzt mal zwanzig", "80"),
+        ("Und jetzt minus zehn", "70"),
+        ("Was ist das Ergebnis?", "70"),
+        ("Mach das Gleiche nochmal, aber mit 30", "40"),
+    ]
+    for text, expected in steps:
+        reply = engine.run_reply_engine(
+            db=None,
+            cfg=mock_config,
+            tts=None,
+            text=text,
+            dialogue_memory=memory,
+            language="de",
+            quiet=True,
+        )
+        assert expected in reply, (text, reply)
+
+
+def test_engine_verb_arithmetic_followups(monkeypatch, mock_config):
+    memory = DialogueMemory()
+    steps = [
+        ("200 + 48 mal 6", "488"),
+        ("Zieh davon 10 ab", "478"),
+        ("Multipliziere das mit 20", "9560"),
+        ("Teile das durch fünf", "1912"),
+    ]
+    for text, expected in steps:
+        reply = engine.run_reply_engine(
+            db=None,
+            cfg=mock_config,
+            tts=None,
+            text=text,
+            dialogue_memory=memory,
+            language="de",
+            quiet=True,
+        )
+        assert expected in reply, (text, reply)
 
 
 def test_engine_clarifies_instead_of_guessing(monkeypatch, mock_config):

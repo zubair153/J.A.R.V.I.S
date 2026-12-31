@@ -6,6 +6,8 @@ Handles memory enrichment, tool planning and execution.
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import json
 import time
 from hashlib import sha256
@@ -1730,6 +1732,106 @@ def _should_stream_reply_turn(*, reply_only_no_tools: bool, tools, on_token, cfg
     )
 
 
+def _safe_recent_messages(dialogue_memory, cfg):
+    """Read recent dialogue without letting a broken memory abort the turn.
+
+    Returns ``(messages, readable)``.  On failure the caller keeps
+    ``is_new_conversation`` False so it does not wipe the hot cache while
+    the memory is unavailable; the turn still proceeds with an empty
+    context and its deterministic paths remain usable.
+    """
+    if dialogue_memory is None:
+        return [], True
+    try:
+        if not dialogue_memory.has_recent_messages():
+            return [], True
+        if hasattr(dialogue_memory, "get_recent_turns_with_tools"):
+            messages = dialogue_memory.get_recent_turns_with_tools(
+                max_tool_turns=getattr(cfg, "tool_carryover_max_turns", 2),
+                per_entry_chars=getattr(cfg, "tool_carryover_per_entry_chars", 1200),
+            )
+        else:
+            messages = dialogue_memory.get_recent_messages()
+        return list(messages or []), True
+    except Exception as exc:
+        debug_log(
+            f"dialogue memory read failed: {type(exc).__name__}: {exc}",
+            "memory",
+        )
+        return [], False
+
+
+_BROWSER_LAUNCH_RE = re.compile(
+    r"\b(?:öffne|open|starte|start|lauf|führe)\b.*"
+    r"(?:firefox|brave|chrome|chromium|edge|browser)\b",
+    re.IGNORECASE,
+)
+_BROWSER_FOLLOWUP_RE = re.compile(
+    r"^\s*(?:und\s+(?:jetzt|dann|noch)|jetzt|noch|und)\b",
+    re.IGNORECASE,
+)
+_BROWSER_FOLLOWUP_CUE_RE = re.compile(
+    r"^\s*(?:und\s+(?:jetzt|dann|noch)|jetzt|noch|und)\b[,\s]*",
+    re.IGNORECASE,
+)
+_SITE_URLS = {
+    "youtube": "https://www.youtube.com",
+    "youtube.com": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "wikipedia": "https://www.wikipedia.org",
+    "github": "https://github.com",
+    "reddit": "https://www.reddit.com",
+    "linkedin": "https://www.linkedin.com",
+    "instagram": "https://www.instagram.com",
+    "facebook": "https://www.facebook.com",
+    "netflix": "https://www.netflix.com",
+    "amazon": "https://www.amazon.com",
+    "stackoverflow": "https://stackoverflow.com",
+    "steam": "https://store.steampowered.com",
+    "spotify": "https://open.spotify.com",
+}
+
+
+def _browser_followup_route(text: str, dialogue_memory, language: str):
+    """Route 'und jetzt <site>' after a browser launch to that website.
+
+    The previous user turn must have launched a browser; otherwise the
+    normal router/LLM decides.  Returns a lightweight route object or None.
+    """
+    if dialogue_memory is None or not _BROWSER_FOLLOWUP_RE.match(text or ""):
+        return None
+    getter = getattr(dialogue_memory, "get_recent_messages", None)
+    if not callable(getter):
+        return None
+    try:
+        messages = getter() or []
+    except Exception:
+        return None
+    previous = ""
+    for message in reversed(messages):
+        if isinstance(message, dict) and message.get("role") == "user":
+            previous = str(message.get("content") or "")
+            break
+    if not previous or not _BROWSER_LAUNCH_RE.search(previous):
+        return None
+    target = _BROWSER_FOLLOWUP_CUE_RE.sub("", text or "").strip(" ?.!")
+    if not target:
+        return None
+    if re.match(r"^https?://", target, re.IGNORECASE):
+        url = target
+    elif target.lower().startswith("www."):
+        url = "https://" + target
+    else:
+        key = target.casefold().rstrip("/.")
+        url = _SITE_URLS.get(key)
+        if url is None:
+            first_word = key.split()[0] if key.split() else ""
+            url = _SITE_URLS.get(first_word)
+    if url is None:
+        return None
+    return SimpleNamespace(tool="openBrowserUrl", args={"url": url}, reply=None)
+
+
 def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                     text: str, dialogue_memory: "DialogueMemory",
                     language: Optional[str] = None,
@@ -1836,7 +1938,9 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
             if result.success:
                 reply = _localized_action_reply(result.reply_text, language)
             else:
-                reply = (result.reply_text or result.error_message
+                # On failure prefer the tool's error; never present a
+                # success-sounding reply_text as a completed action.
+                reply = (result.error_message
                          or "Die Aktion konnte nicht ausgeführt werden.")
             _remember_turn(redacted, reply)
             return reply
@@ -1936,7 +2040,10 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
             _log_routing("transcript unreliable", "clarification")
             return clarification_reply(text)
         with performance.section("routing"):
-            _route = route_deterministic(redacted, cfg)
+            _browser_route = _browser_followup_route(
+                redacted, dialogue_memory, language
+            )
+            _route = _browser_route or route_deterministic(redacted, cfg)
             if _route is None:
                 # Store complete calculations so an explicit follow-up
                 # ("und jetzt minus sechs") can continue the last expression
@@ -2007,11 +2114,15 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                 safety_session=safety,
             )
             _log_tool_execution(_route.tool, _result, time.monotonic() - _tool_started)
-            if _result.success and _result.reply_text:
-                _remember_turn(redacted, _result.reply_text)
-                return _result.reply_text
-            _message = (_result.reply_text or _result.error_message
-                        or "Ich konnte diesen Befehl nicht ausführen.")
+            if _result.success:
+                # Only a confirmed success may be reported.  A tool that
+                # returns success=False must not have its (possibly
+                # success-sounding) reply_text surfaced as if it worked.
+                reply = _result.reply_text or "Die Aktion wurde ausgeführt."
+                _remember_turn(redacted, reply)
+                return reply
+            _message = (_result.error_message
+                        or "Die Aktion konnte nicht ausgeführt werden.")
             debug_log(f"deterministic tool failed: {_message}", "planning")
             return _message
 
@@ -2047,18 +2158,15 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
     context_signature = sha256(transcript_context.encode()).hexdigest() if transcript_context else ""
 
     # Step 2: Check for recent dialogue context
-    recent_messages = []
-    is_new_conversation = True
-
-    if dialogue_memory and dialogue_memory.has_recent_messages():
-        if hasattr(dialogue_memory, "get_recent_turns_with_tools"):
-            recent_messages = dialogue_memory.get_recent_turns_with_tools(
-                max_tool_turns=getattr(cfg, "tool_carryover_max_turns", 2),
-                per_entry_chars=getattr(cfg, "tool_carryover_per_entry_chars", 1200),
-            )
-        else:
-            recent_messages = dialogue_memory.get_recent_messages()
+    recent_messages, memory_readable = _safe_recent_messages(dialogue_memory, cfg)
+    if dialogue_memory is None:
+        is_new_conversation = True
+    elif not memory_readable:
+        # Do not clear the hot cache while the memory is unavailable; the
+        # turn continues with an empty context instead of crashing.
         is_new_conversation = False
+    else:
+        is_new_conversation = not bool(recent_messages)
 
     # New conversation reset: when the previous session lapsed past the
     # inactivity window, drop the conversation-scoped cache and any

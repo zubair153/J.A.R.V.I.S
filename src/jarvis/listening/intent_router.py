@@ -636,9 +636,81 @@ def arithmetic_reply(text: str) -> Optional[str]:
     return f"{expression} ist {_format_arithmetic(value)}."
 
 
+def _last_operator(expression: str) -> Optional[str]:
+    """Return the last binary operator in a simple arithmetic expression."""
+    matches = re.findall(r"([+*/-])\s*(-?\d+(?:\.\d+)?)\s*$", expression or "")
+    if matches:
+        return matches[-1][0]
+    matches = list(re.finditer(r"([+*/-])(?=\s*-?\d)", expression or ""))
+    return matches[-1].group(1) if matches else None
+
+
+_GERMAN_NUMBER_WORDS = (
+    frozenset(_GERMAN_SIMPLE_NUMBERS)
+    | frozenset(_GERMAN_TENS)
+    | {"hundert", "tausend", "komma"}
+)
+
+
+def _parse_leading_number(phrase: str) -> Optional[float]:
+    """Parse a leading German/digit number phrase, e.g. 'zwanzig' or
+    'ein und zwanzig'.  Returns None when the phrase does not start with a
+    number; this keeps unrelated words from being silently coerced."""
+    phrase = (phrase or "").strip().lower()
+    if not phrase:
+        return None
+    match = re.match(r"(-?\d+(?:[.,]\d+)?)", phrase)
+    if match:
+        return float(match.group(1).replace(",", "."))
+    tokens = phrase.replace(",", ".").split()
+    collected: list[str] = []
+    for token in tokens:
+        if token in _GERMAN_NUMBER_WORDS or token == "und":
+            collected.append(token)
+        else:
+            break
+    if not collected:
+        return None
+    value = _german_number_to_int("".join(collected))
+    return float(value) if value is not None else None
+
+
+_FILLER_WORDS = (
+    "das|dem|den|der|die|diesen|dieser|dieses|mit|von|davon|mir|dir|dich|"
+    "es|it|the|this|durch|um"
+)
+
+
+def _first_number(text: str) -> Optional[float]:
+    tokens = (text or "").replace(",", ".").split()
+    for index, token in enumerate(tokens):
+        if re.fullmatch(r"-?\d+(?:\.\d+)?", token):
+            return float(token)
+        value = _parse_leading_number(" ".join(tokens[index:]))
+        if value is not None:
+            return value
+    return None
+
+
+def _apply_last_operation(last: dict, operator: str,
+                          number: float) -> Optional[tuple[str, float, str]]:
+    try:
+        base = float(last.get("value"))
+    except (TypeError, ValueError):
+        return None
+    expression = (
+        f"{_format_arithmetic(base)} {operator} {_format_arithmetic(number)}"
+    )
+    value = _evaluate_arithmetic(expression)
+    if value is None:
+        return None
+    return expression, float(value), f"{expression} ist {_format_arithmetic(value)}."
+
+
 def remember_last_arithmetic(dialogue_memory, expression: str,
                              value: float) -> None:
-    """Store the last calculation in the conversation-scoped hot cache.
+    """Store the last calculation (including its last operator) in the
+    conversation-scoped hot cache.
 
     The hot cache is cleared on a new conversation/rewind, so this never
     leaks into an unrelated session.  A missing/memory failure is
@@ -653,6 +725,7 @@ def remember_last_arithmetic(dialogue_memory, expression: str,
         put(LAST_ARITHMETIC_CACHE_KEY, {
             "expression": expression,
             "value": float(value),
+            "operator": _last_operator(expression),
         })
     except Exception:
         pass
@@ -675,9 +748,9 @@ def get_last_arithmetic(dialogue_memory) -> Optional[dict]:
 
 
 def strip_continuation_cue(text: str) -> str:
-    """Remove a leading "und jetzt/danach/dann/noch" continuation cue."""
+    """Remove a leading continuation cue such as 'und jetzt' or 'nochmal'."""
     return re.sub(
-        r"^\s*(?:und\s+)?(?:jetzt|danach|dann|noch)\b[,\s]*",
+        r"^\s*(?:und\s+)?(?:jetzt|danach|dann|noch(?:mal)?)\b[,\s]*",
         "",
         text or "",
         flags=re.IGNORECASE,
@@ -706,65 +779,90 @@ def arithmetic_continuation(
     text: str,
     last: Optional[dict],
 ) -> Optional[tuple[str, float, str]]:
-    """Continue the previous calculation when the user gives a new operand.
+    """Continue the previous calculation from a follow-up utterance.
 
-    Only explicit continuation cues ("und jetzt", "danach", "dann", "noch")
-    combined with an operator and a number are treated as continuations.  A
-    complete expression (``"2 + 2"``) is not a continuation; callers should
-    handle it as a new calculation.  Returns ``(expression, value, reply)``.
+    Handles explicit operands ("und jetzt minus 6", "mal zwanzig"), verb
+    forms ("ziehe davon 10 ab", "multipliziere das mit 20"),
+    result questions ("was ist das Ergebnis?") and repetition
+    ("mach das gleiche nochmal, aber mit 30").  A complete expression is
+    left to the normal new-calculation path.  Returns
+    ``(expression, value, reply)``.
     """
     if not last:
         return None
-    # A complete expression wins: it is a new calculation, not an operand
-    # appended to the previous one.  This also covers a cue-prefixed new
-    # expression such as "und jetzt 2 + 2".  A leading-operator fragment
-    # ("minus sechs") is intentionally not complete.
-    if is_complete_arithmetic_expression(text):
-        return None
-    if is_complete_arithmetic_expression(strip_continuation_cue(text)):
-        return None
     normalised = _normalise(text or "")
-    if not re.search(r"\b(?:und\s+)?(?:jetzt|danach|dann|noch)\b", normalised):
+    if not normalised:
         return None
-    match = re.search(
-        r"(?<![\w])(?P<op>plus|minus|mal|geteilt|durch|[+*/-])(?![\w])"
-        r"\s*(?P<num>\d+(?:[.,]\d+)?|"
-        r"null|eins|eine|zwei|drei|vier|fünf|fuenf|sechs|sieben|acht|neun|"
-        r"zehn|elf|zwölf|zwoelf)\b",
+
+    # Result question: reuse the stored expression/value.
+    if re.search(
+        r"\b(?:was ist das ergebnis|was ergibt das|was das ergebnis|"
+        r"resultat|und das)\b",
         normalised,
-    )
-    if not match:
-        return None
-    operator = match.group("op")
-    if operator in {"plus", "+"}:
-        operator = "+"
-    elif operator in {"minus", "-"}:
-        operator = "-"
-    elif operator in {"mal", "*"}:
-        operator = "*"
-    elif operator in {"geteilt", "durch", "/"}:
-        operator = "/"
-    else:
-        return None
-    number_text = match.group("num").replace(",", ".")
-    if re.fullmatch(r"\d+(?:\.\d+)?", number_text):
-        number = float(number_text)
-    else:
-        number_value = _german_number_to_int(number_text)
-        if number_value is None:
+    ):
+        expression = str(last.get("expression") or "")
+        value = float(last.get("value"))
+        return expression, value, (
+            f"Das Ergebnis von {expression} ist {_format_arithmetic(value)}."
+        )
+
+    # "Same again, but with N": apply the last operation to the last result
+    # and the new number.  This is intentionally explicit; without a number
+    # we do not guess a new calculation.
+    if re.search(r"\b(?:mach(?:e)?\s+(?:das\s+)?gleiche|nochmal|"
+                 r"noch\s+mal|gleiche|wiederhole)\b", normalised):
+        number = _first_number(normalised)
+        if number is None:
+            expression = str(last.get("expression") or "")
+            value = float(last.get("value"))
+            return expression, value, (
+                f"Das Ergebnis ist {_format_arithmetic(value)}."
+            )
+        operator = last.get("operator")
+        if operator not in {"+", "-", "*", "/"}:
             return None
-        number = float(number_value)
-    try:
-        base = float(last.get("value"))
-    except (TypeError, ValueError):
+        return _apply_last_operation(last, operator, number)
+
+    # Leading operator fragment: "minus 6", "mal zwanzig", "geteilt durch 5".
+    # A complete expression is a new calculation, not a continuation.
+    stripped = strip_continuation_cue(normalised)
+    stripped = re.sub(r"\bgeteilt\s+durch\b", "/ ", stripped, flags=re.IGNORECASE)
+    if is_complete_arithmetic_expression(stripped):
         return None
-    expression = (
-        f"{_format_arithmetic(base)} {operator} {_format_arithmetic(number)}"
+    match = re.match(
+        r"^(?P<op>plus|minus|mal|geteilt|durch|[/+-])(?!\w)\s*(?P<rest>.+)$",
+        stripped,
+        flags=re.IGNORECASE,
     )
-    value = _evaluate_arithmetic(expression)
-    if value is None:
-        return None
-    return expression, float(value), f"{expression} ist {_format_arithmetic(value)}."
+    if match:
+        operator = match.group("op").lower()
+        if operator in {"plus", "+"}:
+            operator = "+"
+        elif operator in {"minus", "-"}:
+            operator = "-"
+        elif operator in {"mal", "*"}:
+            operator = "*"
+        elif operator in {"geteilt", "durch", "/"}:
+            operator = "/"
+        else:
+            return None
+        number = _parse_leading_number(match.group("rest"))
+        if number is not None:
+            return _apply_last_operation(last, operator, number)
+
+    # Verb forms without an explicit leading operator.
+    verb_rules = (
+        (r"\b(?:zieh|ziehe|ziehen|abzieh|abziehe|abziehen)\b", "-"),
+        (r"\b(?:addier|addiere|add)\b|\bdazu\b", "+"),
+        (r"\b(?:multiplizier|multipliziere)\b|\bmal\b", "*"),
+        (r"\b(?:teil|teile|teilen|geteil|geteilt)\b", "/"),
+    )
+    for pattern, operator in verb_rules:
+        if re.search(pattern, normalised):
+            number = _first_number(normalised)
+            if number is not None:
+                return _apply_last_operation(last, operator, number)
+    return None
 
 
 _FREECHOICE_ANSWER_RE = re.compile(

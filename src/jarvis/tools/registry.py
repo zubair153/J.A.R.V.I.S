@@ -24,6 +24,7 @@ from .builtin.time_tool import TimeTool
 from .builtin.system_tools import (
     SystemStatsTool,
     LaunchAppTool,
+    OpenBrowserUrlTool,
     SetVolumeTool,
     SetLightTool,
 )
@@ -56,6 +57,7 @@ BUILTIN_TOOLS = {
     "getSystemStats": SystemStatsTool(),
     "getSystemInfo": SystemInfoTool(),
     "launchApp": LaunchAppTool(),
+    "openBrowserUrl": OpenBrowserUrlTool(),
     "setVolume": SetVolumeTool(),
     "setLight": SetLightTool(),
     "timer": TimerTool(),
