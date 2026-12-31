@@ -463,3 +463,74 @@ class TestDaemonOpenRGBLifecycle:
         lifecycle.ensure_running.assert_called_once()
         components.assert_called_once()
         install.assert_called_once()
+
+def test_wled_only_starts_when_rgb_disabled(tmp_path, monkeypatch):
+    """WLED is independent: RGB disabled + WLED enabled must still output."""
+    import threading
+
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+
+    receiver = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    receiver.bind(("127.0.0.1", 0))
+    receiver.settimeout(0.05)
+    port = receiver.getsockname()[1]
+    packets: list[bytes] = []
+    stop = threading.Event()
+
+    def recv_loop():
+        while not stop.is_set():
+            try:
+                data, _ = receiver.recvfrom(65535)
+            except socket.timeout:
+                continue
+            except OSError:
+                return
+            packets.append(data)
+
+    thread = threading.Thread(target=recv_loop, daemon=True)
+    thread.start()
+
+    try:
+        cfg = _make_cfg(
+            rgb_enabled=False,
+            wled_enabled=True,
+            wled_host="127.0.0.1",
+            wled_port=port,
+            wled_led_count=8,
+            wled_segments=[],
+            wled_fps=20,
+            wled_power_enabled=True,
+        )
+        from jarvis.rgb import RGBStateManager as RealRGBStateManager
+
+        created = {}
+
+        def manager_factory(*args, **kwargs):
+            manager = RealRGBStateManager(*args, **kwargs)
+            created["manager"] = manager
+            return manager
+
+        _run_daemon(
+            cfg,
+            manager_factory=manager_factory,
+            visualizer_factory=MagicMock(),
+        )
+
+        manager = created.get("manager")
+        assert manager is not None
+        # OpenRGB is intentionally off; WLED has its own master switch.
+        assert manager.config.enabled is False
+        assert manager.get_status()["wled_enabled"] is True
+        assert manager.get_status()["wled_power"] is True
+
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and not packets:
+            time.sleep(0.02)
+        assert packets, "WLED-only manager should send DDP frames"
+        # The smoke test stops the stack, so assert the pre-stop counters that
+        # the real manager produced before shutdown.
+        assert manager._wled is not None
+        assert manager._wled._frames_sent > 0
+    finally:
+        stop.set()
+        receiver.close()
