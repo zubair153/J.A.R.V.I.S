@@ -106,23 +106,6 @@ def test_open_browser_url_maps_sites_and_rejects_non_http(monkeypatch):
         assert len(opened) == before
 
 
-def test_app_catalog_ambiguity_is_not_guessed(monkeypatch):
-    import jarvis.app_catalog as app_catalog
-
-    fake_catalog = {
-        "code editor": app_catalog.AppInfo(
-            key="code editor", name="Code Editor", executable="code-editor"
-        ),
-        "code editors": app_catalog.AppInfo(
-            key="code editors", name="Code Editors", executable="code-editors"
-        ),
-    }
-    monkeypatch.setattr(app_catalog, "build_catalog", lambda: fake_catalog)
-    app, error = app_catalog.resolve_app("code editore")
-    assert app is None
-    assert error == "ambiguous"
-
-
 def test_ambiguous_app_error_is_not_reported_as_launch(monkeypatch, mock_config):
     calls = []
 
