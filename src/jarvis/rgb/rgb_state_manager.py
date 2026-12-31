@@ -146,6 +146,10 @@ class RGBStateManager:
         self._last_openrgb_update = 0.0
         self._last_tick = 0.0
         self._wled_resync_displayed = False
+        self._last_device_refresh = time.monotonic()
+        self._last_device_error_log = 0.0
+        self._last_write_ok = False
+        self._last_write_at = 0.0
         # Keep the driver alive even when the strip output is off so an
         # explicit power toggle can push black and a later power-on can
         # resync without rebuilding the transport.  The driver's enabled flag
@@ -401,27 +405,41 @@ class RGBStateManager:
         """Update the smoothed TTS RMS level (0.0-1.0)."""
         self._audio_level = max(0.0, min(1.0, float(level)))
 
-    def set_devices(self, device_names: list[str]) -> None:
-        """Select devices by case-insensitive name fragment."""
+    def set_devices(self, device_names: list[str]) -> list[RGBDevice]:
+        """Select devices by case-insensitive name/vendor fragment.
+
+        Matching is intentionally conservative: a configured fragment must
+        occur in a device name or vendor.  Unmatched devices are never
+        selected, so a broad fragment cannot accidentally control unrelated
+        hardware.  Returns the selected devices (also stored on the manager).
+        """
         if not self.config.enabled:
-            return
+            return []
         selected: list[RGBDevice] = []
         seen: set[int] = set()
         available = self._client.get_devices()
         for fragment in device_names:
-            needle = fragment.lower()
+            needle = " ".join(fragment.lower().split())
+            if not needle:
+                continue
             for device in available:
                 if device.id in seen:
                     continue
-                if needle in device.name.lower():
+                haystacks = (
+                    " ".join(device.name.lower().split()),
+                    " ".join((device.vendor or "").lower().split()),
+                )
+                if any(needle in haystack for haystack in haystacks):
                     selected.append(device)
                     seen.add(device.id)
                     break
         self._selected_devices = selected
         logger.debug(
-            "RGB devices selected: %s",
+            "RGB devices selected: %s (available: %d)",
             [d.name for d in selected],
+            len(available),
         )
+        return selected
 
     # ------------------------------------------------------------------
     # Effect computation
@@ -694,6 +712,7 @@ class RGBStateManager:
         if not (self._connected and self._selected_devices):
             return
 
+        write_ok = bool(self._selected_devices)
         for device in self._selected_devices:
             try:
                 colors = self._colors_for_count(device.total_leds, state)
@@ -701,8 +720,12 @@ class RGBStateManager:
                     self._last_colors[device.id] = colors
                     self._client.set_leds(device, colors, verify=False)
             except Exception as exc:
+                write_ok = False
                 self._last_error = f"{device.name}: {exc}"
                 logger.warning("RGB write failed for %s: %s", device.name, exc)
+        if self._selected_devices:
+            self._last_write_ok = write_ok
+            self._last_write_at = time.monotonic()
 
         # Verify periodically (and after state/color changes) without adding
         # a read-back to every frame. A mismatch is logged and retried with
@@ -710,19 +733,25 @@ class RGBStateManager:
         now = time.monotonic()
         if now - self._last_verify >= 2.0:
             self._last_verify = now
+            verify_ok = True
             for device in self._selected_devices:
                 colors = self._last_colors.get(device.id)
                 if not colors:
                     continue
                 try:
                     if not self._client.verify_device(device, colors):
+                        verify_ok = False
                         self._last_error = f"{device.name}: read-back mismatch"
                         logger.warning("RGB read-back mismatch for %s", device.name)
                         # Force a verified rewrite on the next frame.
                         self._last_update = 0.0
                 except Exception as exc:
+                    verify_ok = False
                     self._last_error = f"{device.name}: verify failed: {exc}"
                     logger.warning("RGB verify failed for %s: %s", device.name, exc)
+            if self._selected_devices:
+                self._last_write_ok = verify_ok
+                self._last_write_at = now
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -733,33 +762,86 @@ class RGBStateManager:
             self._last_error = None
             return False
         try:
-            if not self._client.connect():
-                self._last_error = self._client.last_error or "OpenRGB connection failed"
-                return False
-            self.set_devices(self.config.devices)
-            if not self._selected_devices:
-                # Do not report a false connection when the server is up but
-                # none of the configured devices matched. Drop the stale
-                # connection and let the loop reconnect; a server that is
-                # still enumerating devices can then provide them.
-                try:
-                    self._client.disconnect()
-                except Exception:
-                    pass
+            if not self._client.connected:
+                if not self._client.connect():
+                    self._connected = False
+                    self._last_error = (
+                        self._client.last_error or "OpenRGB connection failed"
+                    )
+                    logger.warning("RGB connection failed: %s", self._last_error)
+                    return False
+
+            # OpenRGB may still be enumerating controllers when the socket
+            # handshake completes.  Refresh in place (no re-handshake and no
+            # mode reinitialization) for a few seconds before treating the
+            # result as a real selection problem.
+            deadline = time.monotonic() + 3.0
+            delay = 0.25
+            while True:
+                if not self._client.connected:
+                    break
+                found = self._client.refresh_devices()
+                available = self._client.get_devices()
+                self.set_devices(self.config.devices)
+                if self._selected_devices:
+                    break
+                if found and available:
+                    # The server has devices but none matched: configuration
+                    # mismatch, not a transient enumeration delay.
+                    break
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(delay)
+                delay = min(delay * 2.0, 2.0)
+
+            if not self._client.connected:
                 self._connected = False
                 self._last_error = (
-                    f"No selected RGB devices matched {self.config.devices!r}"
+                    "OpenRGB connection lost during device discovery: "
+                    f"{self._client.last_error or 'unknown error'}"
                 )
-                logger.warning(
-                    "RGB connected but no selected devices found; will retry"
-                )
+                logger.warning("%s", self._last_error)
                 return False
+
+            available = self._client.get_devices()
+            if not self._selected_devices:
+                if available:
+                    self._last_error = (
+                        "No selected RGB devices matched "
+                        f"{self.config.devices!r}; available: "
+                        f"{[d.name for d in available]!r}"
+                    )
+                    logger.error(
+                        "OpenRGB is reachable with %d device(s), but none "
+                        "matched %r; available: %s",
+                        len(available),
+                        self.config.devices,
+                        [d.name for d in available],
+                    )
+                else:
+                    self._last_error = (
+                        "OpenRGB device discovery failed: "
+                        f"{self._client.last_error or 'no controllers reported'}"
+                    )
+                    logger.warning("%s", self._last_error)
+                # Keep a healthy session so the next retry can refresh in
+                # place instead of reconnecting/reinitializing devices.
+                if not self._client.connected:
+                    try:
+                        self._client.disconnect()
+                    except Exception:
+                        pass
+                self._connected = False
+                return False
+
             self._connected = True
             self._last_error = None
+            self._last_device_refresh = time.monotonic()
             logger.debug(
-                "RGB connected: %d device(s) selected: %s",
+                "RGB connected: %d device(s) selected: %s (available: %d)",
                 len(self._selected_devices),
                 self.selected_device_names,
+                len(available),
             )
             return True
         except Exception as exc:
@@ -800,8 +882,7 @@ class RGBStateManager:
         except Exception:
             pass
         ok = self._connect()
-        if ok:
-            self.set_devices(self.config.devices)
+        # _connect() already selects the devices after a successful refresh.
         # WLED is independent: resync it even if OpenRGB did not reconnect.
         if self._wled is not None:
             try:
@@ -849,10 +930,25 @@ class RGBStateManager:
         last_retry = 0.0
         while not self._stop.is_set():
             now = time.monotonic()
+            # When the TCP session is already up but the controller list is
+            # still appearing, retry quickly; a full reconnect is slower.
+            retry_delay = 1.0 if self._client.connected else 5.0
             if (self.config.enabled and not self._connected
-                    and now - last_retry > 5.0):
+                    and now - last_retry >= retry_delay):
                 last_retry = now
                 self._connect()
+
+            # Periodically re-read the controller list so devices that appear
+            # or disappear while Jarvis runs are picked up without
+            # re-handshaking or reinitializing existing devices.
+            if (self._connected and now - self._last_device_refresh >= 15.0):
+                self._last_device_refresh = now
+                if self._client.connected and self._client.refresh_devices():
+                    self.set_devices(self.config.devices)
+                    if not self._selected_devices:
+                        self._connected = False
+                else:
+                    self._connected = False
 
             if (self._connected or self._wled is not None) and (
                 now - self._last_update >= self._update_interval
@@ -881,10 +977,19 @@ class RGBStateManager:
         logger.debug("RGB state manager loop stopped")
 
     def get_status(self) -> dict:
-        """Return a detailed status snapshot for logs/UI."""
+        """Return a detailed status snapshot for logs/UI.
+
+        ``connected`` means the OpenRGB session is up and at least one
+        configured device is selected.  The separate fields distinguish a
+        reachable server, discovered devices, selected devices and the last
+        successful write so an empty/partial device list is not reported as
+        a healthy connection.
+        """
         with self._state_lock:
             state = self._state
             base_color = self._base_color.to_hex()
+        now = time.monotonic()
+        available = self._client.get_devices()
         return {
             "enabled": self.config.enabled,
             "connected": self._connected,
@@ -895,6 +1000,22 @@ class RGBStateManager:
             )],
             "devices": [d.name for d in self._selected_devices],
             "device_count": len(self._selected_devices),
+            "openrgb_server_reachable": self._client.connected,
+            "openrgb_devices_found": len(available),
+            "openrgb_available_devices": [d.name for d in available],
+            "openrgb_devices_selected": len(self._selected_devices),
+            "openrgb_last_error": self._client.last_error,
+            "device_selection_error": (
+                self._last_error
+                if self._client.connected and not self._selected_devices
+                else None
+            ),
+            "openrgb_last_write_ok": self._last_write_ok,
+            "openrgb_last_write_age_s": (
+                round(now - self._last_write_at, 3)
+                if self._last_write_at
+                else None
+            ),
             "base_color": base_color,
             "phase": round(self._phase, 6),
             "audio_level": round(self._audio_level_smooth, 4),

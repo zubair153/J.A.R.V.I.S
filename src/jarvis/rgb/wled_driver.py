@@ -306,9 +306,17 @@ class WLEDDriver:
 
     The driver never animates and never decides the Jarvis state.  It accepts
     a frame provider, sends only when the configured cadence elapses, skips
-    identical payloads, isolates UDP errors, and reduces the frame rate
-    controllably after send failures.  Reconnection is lazy: the next due
-    frame re-creates the UDP socket and sends the current Jarvis frame.
+    identical payloads within the heartbeat window, isolates UDP errors, and
+    reduces the frame rate controllably after send failures.  Reconnection is
+    lazy: the next due frame re-creates the UDP socket and sends the current
+    Jarvis frame.
+
+    DDP has no acknowledgment.  ``get_status()`` therefore separates the
+    local transport facts (driver started, last UDP send, last send error,
+    counters) from reception by the ESP8266, which is reported as
+    ``wled_received: null`` because no backchannel exists.  Elapsed time
+    without a *new unique* frame is not a disconnect signal; identical frames
+    are retransmitted on a heartbeat cadence.
     """
 
     def __init__(
@@ -331,9 +339,15 @@ class WLEDDriver:
         self._last_payload = b""
         self._last_sent_at = 0.0
         self._last_success = 0.0
+        self._last_send_ok = False
+        # DDP is UDP and has no acknowledgement.  A frame that is identical
+        # to the last one is normally skipped, but it is retransmitted as a
+        # bounded heartbeat so a static animation cannot look like a silent
+        # link.  Silence is never treated as evidence that WLED disappeared.
         self._current_fps = self._clamp_fps(config.fps)
         self._configured_fps = self._current_fps
         self._min_fps = self._clamp_fps(config.min_fps)
+        self._heartbeat_interval = max(1.0 / self._configured_fps, 0.5)
         self._failures = 0
         self._successes = 0
         self._force_next = True
@@ -349,6 +363,7 @@ class WLEDDriver:
         self._packets_sent = 0
         self._deduped = 0
         self._send_errors = 0
+        self._resyncs = 0
         self._last_error: Optional[str] = None
         self._last_error_log = 0.0
         self._started = False
@@ -448,6 +463,7 @@ class WLEDDriver:
                 self._force_next = False
                 self._resync_pending = False
                 self._connected = False
+                self._last_send_ok = False
                 self._last_sent_at = self._clock()
                 return
             if self.config.connect_on_start:
@@ -476,10 +492,13 @@ class WLEDDriver:
             self._last_payload = b""
             self._last_sent_at = 0.0
             self._last_success = 0.0
+            self._last_send_ok = False
             self._connected = False
             self._needs_reconnect = False
             self._force_next = True
             self._resync_pending = True
+            self._resyncs += 1
+            self._heartbeat_interval = max(1.0 / self._configured_fps, 0.5)
             self._close_socket()
             if config.enabled and config.power_enabled:
                 self.start()
@@ -489,6 +508,8 @@ class WLEDDriver:
             self._stopped = True
             self._force_next = False
             self._resync_pending = False
+            self._started = False
+            self._last_send_ok = False
             self._connected = False
             self._close_socket()
 
@@ -514,7 +535,9 @@ class WLEDDriver:
             self._resync_pending = True
             self._last_sent_at = 0.0
             self._last_success = 0.0
+            self._last_send_ok = False
             self._last_error = None
+            self._resyncs += 1
 
     def publish(
         self,
@@ -539,24 +562,10 @@ class WLEDDriver:
                 return False
             now = self._clock()
 
-            if self._last_success and now - self._last_success >= (
-                self.config.timeout_ms / 1000.0
-            ):
-                if not self._auto_reconnect:
-                    self._needs_reconnect = True
-                    self._connected = False
-                    self._set_error(
-                        "WLED timeout; auto-reconnect disabled, manual reconnect required"
-                    )
-                    return False
-                # The host has been silent for longer than the configured
-                # timeout: re-create the socket and resync the current frame.
-                self._close_socket()
-                self._connected = False
-                self._resync_pending = True
-                self._set_error(
-                    "no successful WLED frame within timeout; resyncing"
-                )
+            # DDP has no acknowledgement.  Do not infer a disconnect from
+            # elapsed time: a static animation legitimately produces identical
+            # frames.  Those are retransmitted as a heartbeat below, while real
+            # link problems surface as UDP send errors and are handled there.
 
             if self._test_frame is not None and now >= self._test_until:
                 # Test pattern expired: resume the current Jarvis frame.
@@ -609,11 +618,18 @@ class WLEDDriver:
             self._set_error(f"invalid frame: {exc}")
             return False
 
-        # Identical frames are not re-sent.  A forced frame (power-on,
-        # reconnect, test expiry) bypasses deduplication so WLED re-renders.
+        # Identical frames are not re-sent inside the heartbeat window.
+        # After that window the same payload is sent again so the strip
+        # keeps receiving a fresh frame and the status can report a real
+        # last-send time instead of mistaking silence for a disconnect.
+        # A forced frame (power-on, reconnect, test expiry) always sends.
+        now = self._clock()
         if payload == self._last_payload and not force:
-            self._deduped += 1
-            return False
+            if now - self._last_sent_at >= self._heartbeat_interval:
+                force = True
+            else:
+                self._deduped += 1
+                return False
 
         packets = self._build_packets(payload)
         try:
@@ -631,6 +647,7 @@ class WLEDDriver:
         self._last_payload = payload
         self._last_sent_at = now
         self._last_success = now
+        self._last_send_ok = True
         self._connected = True
         self._frames_sent += 1
         self._packets_sent += len(packets)
@@ -733,6 +750,8 @@ class WLEDDriver:
     def _handle_send_failure(self, exc: OSError) -> None:
         self._send_errors += 1
         self._failures += 1
+        self._successes = 0
+        self._last_send_ok = False
         self._connected = False
         self._close_socket()
         if not self._auto_reconnect:
@@ -747,9 +766,10 @@ class WLEDDriver:
             return
         # Controlled rate reduction: halve the cadence, floored at min_fps.
         self._current_fps = max(self._min_fps, self._current_fps / 2.0)
-        # Prevent an immediate retry storm; the next attempt uses the reduced
-        # cadence.  The next frame is always the full current Jarvis frame.
-        self._force_next = False
+        # Prevent an immediate retry storm while still forcing the
+        # next frame to be attempted: a duplicate of the last frame must not
+        # be silently skipped after a transport failure.
+        self._last_payload = b""
         self._last_sent_at = self._clock()
         self._set_error(f"WLED send failed: {exc}")
 
@@ -777,11 +797,30 @@ class WLEDDriver:
             )
             return {
                 "enabled": bool(self.config.enabled and not self._stopped),
-                "connected": self._connected,
+                # DDP is UDP: a successful sendto() only proves that the
+                # packet left the local machine.  There is no receiver
+                # acknowledgment, so wled_received stays null and
+                # ack_available is false.
+                "connected": bool(
+                    self.config.enabled
+                    and self._started
+                    and not self._stopped
+                    and not self._needs_reconnect
+                    and self._last_send_ok
+                    and self._last_sent_at > 0
+                ),
+                "driver_started": bool(self._started and not self._stopped),
+                "udp_sent": bool(
+                    self._last_send_ok and self._last_sent_at > 0
+                ),
+                "last_send_ok": bool(self._last_send_ok),
+                "wled_received": None,
+                "ack_available": False,
                 "host": self.config.host,
                 "port": self.config.port,
                 "led_count": self.config.led_count,
                 "power_enabled": self._power_enabled,
+                "output_enabled": self._power_enabled,
                 "test_active": (
                     self._test_frame is not None
                     and self._clock() < self._test_until
@@ -798,6 +837,7 @@ class WLEDDriver:
                 "packets_sent": self._packets_sent,
                 "deduped": self._deduped,
                 "send_errors": self._send_errors,
+                "resyncs": self._resyncs,
                 "stopped": self._stopped,
                 "started": self._started,
                 "auto_reconnect": self._auto_reconnect,

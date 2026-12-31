@@ -340,7 +340,7 @@ class SetVolumeTool(Tool):
             "'louder', 'quieter', 'set volume to 50' or 'how loud is it'. "
             "Also use for German phrases such as 'Lautstärke auf Maximum', "
             "'Lautstärke auf 50 Prozent', 'lauter', 'leiser', 'Ton stumm' "
-            "or 'wie laut ist es'. Returns a ready-to-say answer."
+            "or 'wie laut ist die Lautstärke'. Returns a ready-to-say answer."
         )
 
     @property

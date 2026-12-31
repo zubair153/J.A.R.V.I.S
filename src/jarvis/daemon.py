@@ -406,8 +406,8 @@ def cancel_active_chat_query() -> None:
         debug_log("chat query cancellation requested", "chat")
 
 
-def _set_rgb_speech_state(state_name: str) -> None:
-    """Switch the RGB manager to a speech state, ignoring disabled RGB."""
+def _set_rgb_state(state_name: str) -> None:
+    """Switch the RGB manager to a state, ignoring disabled RGB."""
     manager = globals().get("_global_rgb_manager")
     if manager is None:
         return
@@ -415,7 +415,12 @@ def _set_rgb_speech_state(state_name: str) -> None:
         from .rgb import JarvisRGBState
         manager.set_state(getattr(JarvisRGBState, state_name))
     except Exception as exc:
-        debug_log(f"RGB speech state failed: {exc}", "rgb")
+        debug_log(f"RGB state failed: {exc}", "rgb")
+
+
+def _set_rgb_speech_state(state_name: str) -> None:
+    """Switch the RGB manager to a speech state, ignoring disabled RGB."""
+    _set_rgb_state(state_name)
 
 
 def _with_rgb_speech_state(callback, state_name: str):
@@ -571,21 +576,31 @@ def submit_text_query(
             def _token_handler(chunk: str) -> None:
                 _notify_chat("token", chunk, callbacks=callbacks, use_ipc=use_ipc)
 
-            reply = run_reply_engine(
-                db=db,
-                cfg=cfg,
-                tts=tts,
-                text=text,
-                dialogue_memory=dm,
-                language=None,
-                quiet=True,
-                spoken_output=tts_enabled,
-                cancel_event=cancel_event,
-                on_speech_started=speech_started,
-                on_speech_finished=speech_finished,
-                performance=record,
-                on_token=_token_handler,
-            )
+            # THINKING stays active across routing, tools and multi-step
+            # generation.  SPEAKING/IDLE are driven by the TTS callbacks so
+            # IDLE is never set before playback finishes.
+            _set_rgb_state("THINKING")
+            try:
+                reply = run_reply_engine(
+                    db=db,
+                    cfg=cfg,
+                    tts=tts,
+                    text=text,
+                    dialogue_memory=dm,
+                    language=None,
+                    quiet=True,
+                    spoken_output=tts_enabled,
+                    cancel_event=cancel_event,
+                    on_speech_started=speech_started,
+                    on_speech_finished=speech_finished,
+                    performance=record,
+                    on_token=_token_handler,
+                )
+            finally:
+                if not tts_enabled and _global_rgb_manager is not None:
+                    # Text-only turn: there is no playback callback to
+                    # return to IDLE.
+                    _set_rgb_state("IDLE")
             if reply:
                 print(f"[TTS] response received ({len(reply)} chars)", flush=True)
             if cancel_event.is_set() or reply is None:

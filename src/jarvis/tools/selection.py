@@ -115,6 +115,29 @@ _STOP_WORDS = frozenset({
     "off", "over", "just", "also", "very", "too", "some", "any", "all",
 })
 
+# German function words/pronouns/articles/auxiliaries.  Without these the
+# keyword selector can match a tool description on an incidental token such
+# as the standalone "es" in "wie laut ist es".
+_GERMAN_STOP_WORDS = frozenset({
+    "ich", "du", "er", "sie", "es", "wir", "ihr", "man",
+    "mir", "dich", "dir", "mich", "uns", "euch", "einer",
+    "ist", "sind", "war", "waren", "hat", "haben", "hatte", "gehabt",
+    "kann", "konnte", "will", "wollte", "muss", "musste", "soll",
+    "sollte", "möchte", "möchtest", "möchten",
+    "bitte", "danke", "ja", "nein", "doch", "denn", "aber", "und",
+    "oder", "den", "die", "das", "dem", "des", "ein", "eine", "einen",
+    "einem", "einer", "mein", "meine", "meinen", "meinem", "meiner",
+    "dein", "deine", "deinen", "deinem", "deiner", "sein", "seine",
+    "seinen", "seinem", "seiner", "ihr", "ihre", "ihren", "ihrem",
+    "ihrer", "unser", "unsere", "unserem", "unserer",
+    "hier", "dort", "noch", "auch", "nur", "wie", "was", "wer", "wo",
+    "wann", "warum", "welcher", "welche", "welches",
+    "im", "ins", "am", "auf", "bei", "nach", "vor", "zu", "zum", "zur",
+    "mit", "von", "fur", "für", "durch", "gegen", "uber", "über",
+    "unter", "neben", "hinter", "zwischen", "ohne", "um", "an",
+})
+_STOP_WORDS = frozenset(set(_STOP_WORDS) | set(_GERMAN_STOP_WORDS))
+
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _CAMEL_RE = re.compile(r"(?<=[a-z])(?=[A-Z])")
 

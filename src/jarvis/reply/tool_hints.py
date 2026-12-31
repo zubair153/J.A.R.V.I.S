@@ -126,6 +126,16 @@ def suggest_tool(query: str, available: set[str] | frozenset[str] | tuple[str, .
     return ToolHint(name=name, step=step)
 
 
+# Words that carry no topic of their own.  A query made only of these
+# ("such dir eine aus, mir egal") is a free-choice/answer, not a lookup.
+_FREE_CHOICE_TOKENS = frozenset({
+    "dir", "euch", "uns", "mir", "sich", "sein", "eine", "einen", "einem",
+    "einer", "etwas", "was", "irgendwas", "aus", "egal", "ja", "nein",
+    "mal", "doch", "denn", "ich", "du", "er", "sie", "es", "wir", "ihr",
+    "bitte", "oder", "und", "gern", "weg",
+})
+
+
 def suggest_web_search(query: str, available: set[str] | frozenset[str] | tuple[str, ...]) -> ToolHint | None:
     """Deterministic web search for short, explicit look-up requests."""
     if not isinstance(query, str) or not query.strip() or "webSearch" not in available:
@@ -147,5 +157,13 @@ def suggest_web_search(query: str, available: set[str] | frozenset[str] | tuple[
         flags=re.IGNORECASE,
     ).strip(" ?.!")
     if not distilled:
+        return None
+    topic_tokens = [
+        token for token in re.findall(r"[a-z0-9]+", distilled.casefold())
+        if token not in _FREE_CHOICE_TOKENS
+    ]
+    if not topic_tokens:
+        # "Such dir eine aus, mir egal" / "take one, whatever" is a
+        # free-choice answer in the prior dialogue, not a web query.
         return None
     return ToolHint(name="webSearch", step=f"webSearch search_query='{distilled}'")

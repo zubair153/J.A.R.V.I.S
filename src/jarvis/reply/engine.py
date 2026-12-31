@@ -1739,7 +1739,13 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                     on_token=None) -> Optional[str]:
     import uuid as _uuid
     turn_id = _uuid.uuid4().hex[:12]
-    debug_log(f"turn {turn_id} started: query={text[:80]!r}", "planning")
+    # Never write the spoken text (personal data) to debug logs.  Keep a
+    # length for correlation; callers that need the exact transcript already
+    # hold it in memory.
+    debug_log(
+        f"turn {turn_id} started: query_length={len(text)} query=redacted",
+        "planning",
+    )
     """
     Generate a reply and return its final text.
 
@@ -1781,7 +1787,11 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
 
     # Step 1: Redact sensitive information
     redacted = redact(text)
-    debug_log(f"input: processed={redacted!r} language={language!r}", "voice")
+    debug_log(
+        f"input: processed_length={len(redacted)} "
+        f"processed=redacted language={language!r}",
+        "voice",
+    )
     transcript_context = speech_context.render() if speech_context else ""
 
     # Central action safety: resolve an explicit confirmation before any
@@ -1908,7 +1918,13 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
     try:
         from ..listening.intent_router import (
             arithmetic_clarification,
+            arithmetic_continuation,
+            arithmetic_details,
             arithmetic_reply,
+            get_last_arithmetic,
+            is_complete_arithmetic_expression,
+            remember_last_arithmetic,
+            strip_continuation_cue,
             clarification_reply,
             is_incomplete_input,
             looks_knowledge_chat,
@@ -1922,9 +1938,34 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
         with performance.section("routing"):
             _route = route_deterministic(redacted, cfg)
             if _route is None:
-                _arithmetic = arithmetic_reply(redacted)
-                if _arithmetic is not None:
-                    _log_routing("arithmetic", "reply")
+                # Store complete calculations so an explicit follow-up
+                # ("und jetzt minus sechs") can continue the last expression
+                # instead of being treated as a new, incomplete request.
+                _candidate = redacted
+                _stripped = strip_continuation_cue(redacted)
+                if (_stripped and _stripped != redacted
+                        and is_complete_arithmetic_expression(_stripped)):
+                    _candidate = _stripped
+                _details = arithmetic_details(_candidate)
+                if _details is not None:
+                    _expression, _value = _details
+                    remember_last_arithmetic(
+                        dialogue_memory, _expression, _value
+                    )
+                    _arithmetic = arithmetic_reply(_candidate)
+                    if _arithmetic is not None:
+                        _log_routing("arithmetic", "reply")
+                        _remember_turn(redacted, _arithmetic)
+                        return _arithmetic
+                _continuation = arithmetic_continuation(
+                    redacted, get_last_arithmetic(dialogue_memory)
+                )
+                if _continuation is not None:
+                    _expression, _value, _arithmetic = _continuation
+                    remember_last_arithmetic(
+                        dialogue_memory, _expression, _value
+                    )
+                    _log_routing("arithmetic continuation", "reply")
                     _remember_turn(redacted, _arithmetic)
                     return _arithmetic
                 _clarification = arithmetic_clarification(redacted)

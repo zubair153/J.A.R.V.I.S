@@ -16,6 +16,10 @@ import numpy as np
 
 from ..debug import debug_log
 
+# Home Assistant's Wyoming Vosk provider expects 16 kHz mono PCM.  Capture
+# may use a different device rate, so resampling belongs at the STT boundary.
+ASR_SAMPLE_RATE = 16000
+
 
 class VoskSTT:
     def __init__(self, cfg) -> None:
@@ -43,31 +47,97 @@ class VoskSTT:
             debug_log("Vosk: circuit breaker active, skipping", "voice")
             return None
 
+        source_rate = int(sample_rate) if sample_rate else ASR_SAMPLE_RATE
         pcm = self._to_pcm16(audio)
         if not pcm:
             return None
 
-        min_bytes = int(0.3 * sample_rate * 2)
+        # Wyoming's Vosk provider is a 16 kHz mono service.  Resample at this
+        # boundary so a 44.1/48 kHz capture or PTT path cannot send a wrong
+        # AudioStart rate or WAV header to Wyoming/Home Assistant.
+        pcm = self._resample_pcm16(pcm, source_rate, ASR_SAMPLE_RATE)
+        sample_rate = ASR_SAMPLE_RATE
+
+        # Align the minimum with the listener's short-audio window (0.15 s).
+        # Short input is still sent; an empty result can be retried through
+        # the Home Assistant REST endpoint below.
+        min_bytes = int(0.15 * sample_rate * 2)
         if len(pcm) < min_bytes:
             debug_log(f"Vosk: audio too short ({len(pcm)} bytes < {min_bytes}), skipping", "voice")
             return ""
 
-        debug_log(f"Vosk: sending {len(pcm)} bytes ({len(pcm)/sample_rate/2:.2f}s) at {sample_rate}Hz", "voice")
+        debug_log(
+            f"Vosk: sending {len(pcm)} bytes "
+            f"({len(pcm)/sample_rate/2:.2f}s) at {sample_rate}Hz "
+            f"model={self.model!r} language={self.language!r}",
+            "voice",
+        )
 
         text = self._transcribe_wyoming(pcm, sample_rate)
+        used_rest = False
         if text is None:
             if self._last_error is None:
                 self._last_error = "Wyoming STT request failed or timed out"
             debug_log("Vosk Wyoming: no response, trying HA REST", "voice")
             text = self._transcribe_ha_rest(pcm, sample_rate)
+            used_rest = text is not None
+        elif text == "" and self._pcm_has_audio(pcm):
+            # An empty transcript is not proof of silence.  Retry the same
+            # audio through HA REST before discarding the turn.
+            debug_log("Vosk: empty Wyoming transcript, retrying HA REST", "voice")
+            text = self._transcribe_ha_rest(pcm, sample_rate)
+            used_rest = bool(text)
 
         if text is not None:
             self._last_error = None
             self._failure_count = 0
-            debug_log(f"Vosk: transcript={text!r}", "voice")
+            debug_log(
+                f"Vosk: transcript={text!r} engine="
+                f"{'ha-rest' if used_rest else 'wyoming'}",
+                "voice",
+            )
         else:
             self._last_error = self._last_error or "Wyoming and Home Assistant STT requests failed"
         return text
+
+    @staticmethod
+    def _resample_pcm16(
+        pcm: bytes,
+        source_rate: int,
+        target_rate: int = ASR_SAMPLE_RATE,
+    ) -> bytes:
+        """Linear-interpolate mono int16 PCM between sample rates."""
+        if not pcm or source_rate == target_rate or source_rate <= 0:
+            return pcm
+        samples = np.frombuffer(pcm, dtype=np.int16)
+        if samples.size == 0:
+            return pcm
+        target_count = max(1, int(round(samples.size * target_rate / source_rate)))
+        if target_count == samples.size:
+            return pcm
+        if samples.size == 1:
+            resampled = samples.astype(np.float32)
+        else:
+            source_index = np.linspace(
+                0, samples.size - 1, target_count, dtype=np.float64
+            )
+            resampled = np.interp(
+                source_index,
+                np.arange(samples.size, dtype=np.float64),
+                samples.astype(np.float32),
+            )
+        return resampled.astype(np.int16).tobytes()
+
+    @staticmethod
+    def _pcm_has_audio(pcm: bytes) -> bool:
+        """True when the PCM is not digital silence (int16 RMS threshold)."""
+        if not pcm:
+            return False
+        samples = np.frombuffer(pcm, dtype=np.int16)
+        if samples.size == 0:
+            return False
+        rms = float(np.sqrt(np.mean(samples.astype(np.float32) ** 2)))
+        return rms > 20.0
 
     def _to_pcm16(self, audio) -> bytes:
         if isinstance(audio, (bytes, bytearray)):

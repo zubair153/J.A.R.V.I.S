@@ -4,8 +4,13 @@ import pytest
 
 from jarvis.listening.intent_router import (
     arithmetic_clarification,
+    arithmetic_continuation,
     arithmetic_reply,
+    get_last_arithmetic,
+    remember_last_arithmetic,
+    strip_continuation_cue,
 )
+from jarvis.memory.conversation import DialogueMemory
 from jarvis.reply import engine
 
 
@@ -38,6 +43,94 @@ def test_ambiguous_arithmetic_asks_for_intent():
     assert arithmetic_clarification("mach mal zwei") is not None
     assert arithmetic_clarification("ich habe zwei Äpfel") is None
     assert arithmetic_clarification("zwei mal drei") is None
+
+
+@pytest.mark.parametrize("text", [
+    "fünf mal film",
+    "fünf mal schlau",
+    "fünf mal vom",
+])
+def test_non_number_words_are_never_mapped_to_operands(text):
+    # Mis-transcriptions must not be “corrected” into arithmetic.  The safe
+    # behavior is to refuse execution and ask for a calculation.
+    assert arithmetic_reply(text) is None
+    assert arithmetic_clarification(text) is not None
+
+
+def test_german_compound_decimal_and_multiplier_parsing():
+    assert arithmetic_reply("ein und zwanzig plus fünf") == "21 + 5 ist 26."
+    assert arithmetic_reply("fünfmal drei") == "5 * 3 ist 15."
+    assert arithmetic_reply("fünfmal fünf") == "5 * 5 ist 25."
+    assert arithmetic_reply("fünf Komma fünf plus eins") == "5.5 + 1 ist 6.5."
+    # Mixed ASCII and German operators.
+    assert arithmetic_reply("200 + 48 mal 6") == "200 + 48 * 6 ist 488."
+
+
+def test_arithmetic_continuation_uses_last_result():
+    last = {"expression": "200 + 48 * 6", "value": 488.0}
+    expression, value, reply = arithmetic_continuation(
+        "Und jetzt minus sechs", last
+    )
+    assert expression == "488 - 6"
+    assert value == 482.0
+    assert reply == "488 - 6 ist 482."
+
+
+def test_arithmetic_continuation_requires_cue_and_rejects_new_expression():
+    last = {"expression": "2 + 3", "value": 5.0}
+    assert arithmetic_continuation("minus sechs", last) is None
+    # A cue-prefixed complete expression is a new calculation, not an
+    # operand appended to the previous result.
+    assert arithmetic_continuation("Und jetzt 2 + 2", last) is None
+    assert strip_continuation_cue("Und jetzt 2 + 2") == "2 + 2"
+
+
+def test_last_arithmetic_is_conversation_scoped():
+    memory = DialogueMemory()
+    remember_last_arithmetic(memory, "2 + 3", 5.0)
+    assert get_last_arithmetic(memory)["value"] == 5.0
+    memory.clear_hot_cache()
+    assert get_last_arithmetic(memory) is None
+
+
+def test_engine_continues_last_calculation(monkeypatch, mock_config):
+    memory = DialogueMemory()
+    first = engine.run_reply_engine(
+        db=None,
+        cfg=mock_config,
+        tts=None,
+        text="200 + 48 mal 6",
+        dialogue_memory=memory,
+        language="de",
+        quiet=True,
+    )
+    assert "488" in first
+
+    second = engine.run_reply_engine(
+        db=None,
+        cfg=mock_config,
+        tts=None,
+        text="Und jetzt minus sechs",
+        dialogue_memory=memory,
+        language="de",
+        quiet=True,
+    )
+    assert "482" in second
+    assert "Rechnung" not in second
+
+    # A complete expression after a cue is a new calculation, not an operand
+    # appended to the old result.
+    third = engine.run_reply_engine(
+        db=None,
+        cfg=mock_config,
+        tts=None,
+        text="Und jetzt 2 + 2",
+        dialogue_memory=memory,
+        language="de",
+        quiet=True,
+    )
+    assert "4" in third
+    assert "490" not in third
 
 
 def test_engine_clarifies_instead_of_guessing(monkeypatch, mock_config):

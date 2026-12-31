@@ -105,6 +105,7 @@ class FakeOpenRGB:
         self.ignore_writes = False
         self._lock = threading.Lock()
         self._stop = threading.Event()
+        self.connections = 0
         self._server = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self._server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         self._server.bind(("127.0.0.1", 0))
@@ -120,12 +121,19 @@ class FakeOpenRGB:
         except OSError:
             pass
 
+    def add_device(self, device: dict) -> None:
+        """Add a controller after the client has already connected."""
+        with self._lock:
+            self.devices.append(device)
+
     def _accept_loop(self) -> None:
         while not self._stop.is_set():
             try:
                 conn, _ = self._server.accept()
             except OSError:
                 return
+            with self._lock:
+                self.connections += 1
             threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
 
     def _send(self, conn: socket.socket, device_id: int, command: int,
@@ -431,6 +439,124 @@ class TestOpenRGBClient:
             assert client.get_device_by_name("mouse") is not None
             assert client.get_device_by_name("does-not-exist") is None
         finally:
+            fake.stop()
+
+
+
+class TestOpenRGBDeviceDiscovery:
+    @staticmethod
+    def _device(name: str, vendor: str, count: int = 2,
+                device_type: int = 5) -> dict:
+        return {
+            "name": name,
+            "vendor": vendor,
+            "colors": [RGBColor(0, 0, 0)] * count,
+            "type": device_type,
+        }
+
+    def test_refresh_picks_up_late_controllers_without_reconnect(self):
+        fake = FakeOpenRGB([])
+        try:
+            client = OpenRGBClient(port=fake.port, timeout=2.0)
+            assert client.connect() is True
+            assert client.get_devices() == []
+            # Zero controllers is a retryable enumeration condition, not a
+            # dropped connection.
+            assert client.refresh_devices() is False
+            assert client.connected is True
+            fake.add_device(self._device("HyperX Alloy Elite RGB", "HyperX"))
+            assert client.refresh_devices() is True
+            assert [d.name for d in client.get_devices()] == [
+                "HyperX Alloy Elite RGB"
+            ]
+            assert fake.connections == 1
+        finally:
+            fake.stop()
+
+    def test_manager_recovers_when_server_enumerates_after_start(self):
+        fake = FakeOpenRGB([])
+        manager = None
+        try:
+            manager = _make_manager(fake, devices=["HyperX"])
+            manager.start()
+            assert _wait_for(lambda: fake.connections == 1, 2.0)
+            time.sleep(0.4)
+            assert manager.connected is False
+
+            fake.add_device(self._device("HyperX Alloy Elite RGB", "HyperX"))
+            assert _wait_for(
+                lambda: manager.connected
+                and manager.selected_device_names
+                == ["HyperX Alloy Elite RGB"],
+                5.0,
+            )
+            # Recovery happened through an in-place refresh, not a new
+            # handshake or a reinitialized device session.
+            assert fake.connections == 1
+            status = manager.get_status()
+            assert status["openrgb_server_reachable"] is True
+            assert status["openrgb_devices_found"] == 1
+            assert status["openrgb_devices_selected"] == 1
+            assert status["device_selection_error"] is None
+        finally:
+            if manager is not None:
+                manager.stop()
+            fake.stop()
+
+    def test_mismatch_keeps_session_and_reports_clearly(self):
+        fake = FakeOpenRGB([
+            self._device("HyperX Alloy Elite RGB", "HyperX"),
+            self._device("ROCCAT Kone Aimo 16K", "ROCCAT", device_type=6),
+        ])
+        manager = None
+        try:
+            manager = _make_manager(fake, devices=["DoesNotExist"])
+            manager.start()
+            assert _wait_for(
+                lambda: manager.get_status()["openrgb_devices_found"] == 2,
+                3.0,
+            )
+            # Repeated retries must not reconnect/reinitialize the session.
+            time.sleep(2.5)
+            status = manager.get_status()
+            assert status["openrgb_devices_selected"] == 0
+            assert "No selected RGB devices matched" in (
+                status["device_selection_error"] or ""
+            )
+            assert status["openrgb_server_reachable"] is True
+            assert fake.connections == 1
+        finally:
+            if manager is not None:
+                manager.stop()
+            fake.stop()
+
+    def test_case_insensitive_and_vendor_matching_selects_only_configured(self):
+        fake = FakeOpenRGB([
+            self._device("Alloy Elite RGB", "HyperX"),
+            self._device("Kone Aimo 16K", "ROCCAT", device_type=6),
+        ])
+        manager = None
+        try:
+            manager = _make_manager(
+                fake, devices=["roccat", "HYPERX"]
+            )
+            manager.start()
+            assert _wait_for(
+                lambda: manager.connected
+                and len(manager.selected_device_names) == 2,
+                3.0,
+            )
+            assert set(manager.selected_device_names) == {
+                "Kone Aimo 16K",
+                "Alloy Elite RGB",
+            }
+            assert _wait_for(lambda: bool(fake.writes), 3.0)
+            selected_ids = {d.id for d in manager._selected_devices}
+            written_ids = {device_id for device_id, _ in fake.writes}
+            assert written_ids <= selected_ids
+        finally:
+            if manager is not None:
+                manager.stop()
             fake.stop()
 
 

@@ -87,6 +87,19 @@ def _run(text, *, allow_chat=False, tool_reply="Disk: 10,0% frei."):
     return reply, calls
 
 
+def test_free_choice_answer_is_reply_only_and_no_web_search():
+    reply, calls = _run("Such dir eine aus, mir egal.", allow_chat=True)
+    assert reply
+    assert not any(call[0] == "tool" for call in calls)
+    assert any(call[0] == "chat" for call in calls)
+
+
+def test_health_answer_is_deterministic_and_has_no_tools_or_chat():
+    reply, calls = _run("Mir geht es gut.", allow_chat=False)
+    assert "Gut zu hören" in reply
+    assert calls == []
+
+
 @pytest.mark.parametrize("text,expected", [
     ("wie gehts dir", "mir geht es gut"),
     ("wie geht's", "mir geht es gut"),

@@ -112,8 +112,11 @@ class PushToTalkEngine:
             self._state = state
         debug_log(f"PTT state: {state.value}", "ptt")
         self._emit("status", {"state": state.value})
-        # RGB state update (best-effort)
-        if self._rgb_callback is not None:
+        # RGB state update (best-effort).  Tests and lightweight embeddings
+        # may construct the engine without __init__; tolerate a missing
+        # callback instead of crashing the PTT state transition.
+        rgb_callback = getattr(self, "_rgb_callback", None)
+        if rgb_callback is not None:
             try:
                 # Map PTT states to Jarvis RGB states
                 state_map = {
@@ -126,7 +129,7 @@ class PushToTalkEngine:
                     "SPEAKING": "speaking",
                     "ERROR": "error",
                 }
-                self._rgb_callback(state_map.get(state.value, "idle"))
+                rgb_callback(state_map.get(state.value, "idle"))
             except Exception:
                 pass
 
@@ -404,7 +407,16 @@ class PushToTalkEngine:
             self._set_state(PTTState.IDLE)
             self._resume_vosk_for_mode()
             return
-        self._emit("transcript", {"text": text})
+        raw_text = text
+        try:
+            from ..stt_normalize import normalize_transcript
+            text, corrections = normalize_transcript(text)
+        except Exception as exc:
+            debug_log(f"PTT STT normalization failed: {exc}", "ptt")
+            text, corrections = raw_text, []
+        if corrections:
+            debug_log(f"[PTT-ENGINE] normalized raw={raw_text!r} text={text!r} corrections={corrections}", "ptt")
+        self._emit("transcript", {"text": text, "raw_text": raw_text})
         self._set_state(PTTState.PROCESSING)
         from ..daemon import submit_text_query
 

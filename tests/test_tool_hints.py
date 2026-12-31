@@ -64,6 +64,15 @@ def test_web_search_hint_ignores_local_or_memory_intent():
     assert suggest_web_search("Was habe ich gestern gegessen", TOOLS) is None
 
 
+def test_web_search_hint_ignores_free_choice_answer():
+    assert suggest_web_search("Such dir eine aus, mir egal.", TOOLS) is None
+    assert suggest_web_search("Such dir euch eine aus, egal.", TOOLS) is None
+    # A real topic still produces a hint.
+    hint = suggest_web_search("Suche Python Tutorials", TOOLS)
+    assert hint is not None
+    assert "Python Tutorials" in hint.step
+
+
 def test_web_search_not_used_for_weather_or_time():
     assert suggest_web_search("Wie ist das Wetter in Berlin?", TOOLS) is None
     assert suggest_web_search("Was ist die Zeit?", TOOLS) is None

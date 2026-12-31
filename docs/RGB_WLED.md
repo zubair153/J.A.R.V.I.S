@@ -94,11 +94,13 @@ Add to the Jarvis config (or `config.example.json`):
   frame to the WLED strip only; OpenRGB/Jarvis keep running. When true, the
   current WLED animation resumes with a fade from black. This is separate from
   `wled_enabled`, which stops all WLED output entirely.
-- `wled_timeout_ms`: time without a successful WLED send before the driver
-  resets the UDP socket and resyncs the current frame (default 500 ms).
-- `wled_auto_reconnect`: default true. When false, a send failure or timeout
-  stops automatic retries and requires a manual RGB reconnect; the status
-  exposes `needs_reconnect`.
+- `wled_timeout_ms`: diagnostic/expected cadence (default 500 ms). DDP has no
+  acknowledgment, so the driver does not treat elapsed silence as a disconnect
+  signal; identical frames are retransmitted on a heartbeat instead. A real UDP
+  send failure is handled separately.
+- `wled_auto_reconnect`: default true. When false, a send failure sets
+  `needs_reconnect` and waits for a manual RGB reconnect; silence alone never
+  does.
 - `wled_connect_on_start`: send the first frame immediately; when false the
   first frame waits one WLED interval.
 - No WLED IP is hardcoded. Leave `wled_enabled` false until the host/port and
@@ -135,14 +137,20 @@ both.
   controllably (configured → 1/2 → 1/4 … down to the 5 FPS floor by default), logs rate-limited, and keeps the
   daemon/OpenRGB loop running. The next frame is always the full current
   Jarvis frame.
-- After `wled_timeout_ms` without success, the driver recreates the UDP
-  socket and resyncs the current state/phase. Manual **Reconnect WLED** also resyncs
-  WLED even if OpenRGB reconnection fails. With `wled_auto_reconnect: false`,
-  a failure or timeout instead sets `needs_reconnect` and waits for a manual
-  reconnect.
-- Identical frames are not re-sent. A state change, reconnect, geometry
-  change, power-on, or test-pattern expiry forces a resend even if the bytes
-  happen to match.
+- DDP has no acknowledgment. A successful `sendto()` only proves the packet
+  left the local machine; it is not proof that the ESP8266 received or
+  displayed it. Status exposes `driver_started`, `udp_sent`/`last_send_ok`,
+  `last_sent_age_s`, `last_error`, `send_errors`, `frames_sent`,
+  `packets_sent`, `deduped` and `resyncs`, and explicitly reports
+  `wled_received: null` with `ack_available: false` because no backchannel
+  exists. `connected` means the driver is enabled/running and the last local
+  send succeeded (or is recovering), not that WLED received the frame.
+- Identical frames are skipped inside a heartbeat window (at least 0.5 s or
+  the configured interval) and retransmitted afterwards, so a static animation
+  cannot look like a silent link. There is no timeout-based resync loop.
+  Manual **Reconnect WLED**, config/apply, power-on and test-pattern expiry
+  force a resend even if the bytes match. With `wled_auto_reconnect: false`,
+  a send failure sets `needs_reconnect` and waits for a manual reconnect.
 - Master disable stops all WLED packets. Strip-power-off sends one black frame
   to WLED only; Jarvis/OpenRGB are untouched. Strip-power-on fades from black
   and resumes the current animation. Invalid WLED geometry disables only WLED

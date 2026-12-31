@@ -62,9 +62,20 @@ _WEB_NEED_RE = re.compile(
     r"google|im internet|online)\b",
     re.IGNORECASE,
 )
+# Free-choice/answer constructions are not information requests, even when
+# they contain "such"/"search" or a topic-looking word.
+_FREECHOICE_ANSWER_RE = re.compile(
+    r"^\s*(?:such(?:e|e)?|search)\s+(?:dir|euch|uns|mir)\s+"
+    r"(?:eine|etwas|was|irgendwas|einen|einem|einer)?\s*aus\b"
+    r".*\b(?:egal|whatever)\b"
+    r"|^\s*(?:nimm|take)\b.*\b(?:egal|whatever)\b",
+    re.IGNORECASE,
+)
 
 
 def _web_search_needed(query: str) -> bool:
+    if _FREECHOICE_ANSWER_RE.search(query or ""):
+        return False
     return bool(_WEB_NEED_RE.search(query or ""))
 
 

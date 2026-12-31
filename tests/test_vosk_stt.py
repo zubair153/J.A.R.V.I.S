@@ -322,3 +322,74 @@ def test_check_connection_false_when_unreachable(monkeypatch):
     client = VoskSTT(_cfg(vosk_wyoming_port=1, vosk_timeout_sec=0.5))
     assert client.check_connection() is False
     assert client._last_error is not None
+
+
+def test_transcribe_resamples_48k_to_16k_and_retries_empty(monkeypatch):
+    client = VoskSTT(_cfg())
+    calls = {}
+
+    def fake_wyoming(pcm, rate):
+        calls["wyoming_rate"] = rate
+        calls["wyoming_bytes"] = len(pcm)
+        return ""
+
+    def fake_rest(pcm, rate):
+        calls["rest_rate"] = rate
+        calls["rest_bytes"] = len(pcm)
+        return "fünf mal fünf"
+
+    monkeypatch.setattr(client, "_transcribe_wyoming", fake_wyoming)
+    monkeypatch.setattr(client, "_transcribe_ha_rest", fake_rest)
+
+    # 1 s captured at 48 kHz must be sent to Wyoming/REST as 16 kHz mono.
+    audio = np.ones(48000, dtype=np.float32) * 0.1
+    result = client.transcribe(audio, sample_rate=48000)
+    assert result == "fünf mal fünf"
+    assert calls["wyoming_rate"] == 16000
+    assert calls["rest_rate"] == 16000
+    assert calls["wyoming_bytes"] == calls["rest_bytes"] == 16000 * 2
+
+
+def test_short_audio_minimum_is_150ms(monkeypatch):
+    client = VoskSTT(_cfg())
+    calls = []
+
+    def fake_wyoming(pcm, rate):
+        calls.append((rate, len(pcm)))
+        return ""
+
+    monkeypatch.setattr(client, "_transcribe_wyoming", fake_wyoming)
+    monkeypatch.setattr(
+        client, "_transcribe_ha_rest",
+        lambda pcm, rate: calls.append(("rest", rate, len(pcm))) or "",
+    )
+
+    # 0.20 s is accepted and sent at the canonical 16 kHz rate.
+    assert client.transcribe(
+        np.zeros(3200, dtype=np.float32), sample_rate=16000
+    ) == ""
+    assert calls == [(16000, 3200 * 2)]
+
+    # 0.10 s is below the aligned minimum and is not sent at all.
+    assert client.transcribe(
+        np.zeros(1600, dtype=np.float32), sample_rate=16000
+    ) == ""
+    assert calls == [(16000, 3200 * 2)]
+
+
+def test_silent_empty_wyoming_result_does_not_call_rest(monkeypatch):
+    client = VoskSTT(_cfg())
+    calls = []
+    monkeypatch.setattr(
+        client, "_transcribe_wyoming",
+        lambda pcm, rate: calls.append("wy") or "",
+    )
+    monkeypatch.setattr(
+        client, "_transcribe_ha_rest",
+        lambda pcm, rate: calls.append("rest") or "rest",
+    )
+    # Digital silence with an empty transcript is not worth a REST retry.
+    assert client.transcribe(
+        np.zeros(16000, dtype=np.float32), sample_rate=16000
+    ) == ""
+    assert calls == ["wy"]

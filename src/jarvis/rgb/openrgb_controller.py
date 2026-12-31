@@ -611,13 +611,63 @@ class OpenRGBClient:
                     return device
         return None
 
-    def refresh(self) -> bool:
-        """Re-read the device list and metadata."""
+    def _fetch_devices_locked(self) -> tuple[list[RGBDevice], Optional[str]]:
+        """Read the current controller list without dropping the session.
+
+        Returns ``(devices, error)``.  A zero-controller answer is a
+        retryable condition (OpenRGB may still be enumerating), not a
+        connection failure; transport/protocol errors close the socket so the
+        caller can reconnect.
+        """
+        if not self._connected or self._sock is None:
+            return [], "not connected to OpenRGB"
+        try:
+            count_body = self._request_locked(
+                0, _CMD_REQUEST_CONTROLLER_COUNT
+            )
+            if len(count_body) < 4:
+                raise OpenRGBProtocolError("empty controller count response")
+            count = struct.unpack("<I", count_body[:4])[0]
+            if count == 0:
+                return [], "OpenRGB reported 0 controllers"
+            devices: list[RGBDevice] = []
+            for index in range(count):
+                body = self._request_locked(
+                    index,
+                    _CMD_REQUEST_CONTROLLER_DATA,
+                    struct.pack("<I", self._protocol_version),
+                )
+                devices.append(_parse_controller(index, body))
+            return devices, None
+        except (OpenRGBError, OSError, ValueError, struct.error) as exc:
+            self._last_error = str(exc)
+            self._close_locked()
+            return [], str(exc)
+
+    def refresh_devices(self) -> bool:
+        """Re-read controllers in place; True when at least one exists.
+
+        A zero-controller response clears the stale list and is retryable:
+        the server may still be enumerating controllers.  Transport errors
+        close the socket so the caller can reconnect.
+        """
         with self._lock:
-            was_connected = self._connected
-            if was_connected:
-                self._close_locked()
-            return self.connect()
+            devices, error = self._fetch_devices_locked()
+            if devices:
+                self._devices = devices
+                self._last_error = None
+                return True
+            if error and "0 controllers" in error:
+                self._devices = []
+                self._last_error = error
+            return False
+
+    def refresh(self) -> bool:
+        """Re-read the device list, reconnecting only if the session died."""
+        with self._lock:
+            if not self._connected:
+                return self.connect()
+            return self.refresh_devices()
 
     # ------------------------------------------------------------------
     # Writes

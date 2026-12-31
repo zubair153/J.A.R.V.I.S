@@ -73,6 +73,33 @@ _PLEASANT = frozenset({
 
 # Health questions get a short, natural, informal answer without an LLM
 # round trip; the 1.2B model otherwise drifts into formal or odd phrasing.
+# Answers to health questions.  These must not start a memory/tool round
+# trip: “Mir geht es gut.” is a conversational reply, not a request to look
+# something up or change the volume.
+_HEALTH_ANSWERS = frozenset({
+    "mir geht es gut",
+    "mir geht es gut danke",
+    "mir gut",
+    "es geht gut",
+    "es geht gut danke",
+    "gut danke",
+    "gut und dir",
+    "gut und dir danke",
+    "gut danke und dir",
+    "ganz gut",
+    "ganz gut danke",
+    "miteinander gut",
+    "habe es gut",
+    "i'm good",
+    "im good",
+    "doing well",
+    "pretty good",
+    "not bad",
+    "all good",
+    "can't complain",
+    "cant complain",
+})
+
 _HEALTH_QUESTIONS = frozenset({
     "wie geht es dir", "wie geht dir", "wie gehts dir", "wie gehts",
     "wie geht's dir", "wie geht's", "wie gehst du", "wie laeuft's", "wie laeuft es",
@@ -86,6 +113,8 @@ def _core_reply(phrase: str, assistant_name: str) -> str | None:
         return "Bereit zu helfen."
     if phrase in _PLEASANT:
         return "Schön, dich zu hören."
+    if phrase in _HEALTH_ANSWERS:
+        return "Gut zu hören. Und dir?"
     if phrase in _HEALTH_QUESTIONS:
         return "Mir geht es gut, danke. Und dir?"
     if phrase in _THANKS:
@@ -160,4 +189,5 @@ def is_smalltalk(text: str) -> bool:
         if words[:middle] == words[middle:]:
             phrase = " ".join(words[:middle])
     return (phrase in _SMALLTALK or phrase in _HEALTH_QUESTIONS
+            or phrase in _HEALTH_ANSWERS
             or phrase in _ACTIVITY or phrase in _PLEASANT)

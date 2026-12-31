@@ -410,27 +410,160 @@ class TestWLEDDriver:
                 driver.stop()
             receiver.stop()
 
-    def test_timeout_resyncs_current_frame(self):
+    def test_static_frame_heartbeat_prevents_false_disconnect(self):
         receiver = FakeWLEDUDP()
         clock = FakeClock()
         driver = None
         try:
-            driver = WLEDDriver(self._config(receiver.port), clock=clock)
+            driver = WLEDDriver(
+                self._config(receiver.port, fps=20, timeout_ms=200),
+                clock=clock,
+            )
             driver.start()
             frame = [RGBColor(i, 0, 0) for i in range(8)]
             assert driver.publish(lambda: frame, force=True) is True
             assert _wait_for_packets(receiver, 1)
 
-            # Simulate a silent network loss: no successful send for longer
-            # than the configured timeout, but the socket has not errored yet.
-            driver._last_success = clock.now - 0.6
-            clock.advance(0.01)
+            # The old implementation treated more than the timeout without a
+            # *new unique* frame as a disconnect and logged/resynced.  A
+            # static frame must instead be retransmitted as a heartbeat while
+            # staying connected.
+            clock.advance(3.0)
             assert driver.publish(lambda: frame) is True
             assert _wait_for_packets(receiver, 2)
             status = driver.get_status()
             assert status["connected"] is True
-            assert status["frames_sent"] == 2
+            assert status["udp_sent"] is True
+            assert status["last_send_ok"] is True
             assert status["last_error"] is None
+            assert status["resyncs"] == 0
+            assert status["wled_received"] is None
+            assert status["ack_available"] is False
+
+            # Another long idle period: still connected, still no resync.
+            clock.advance(3.0)
+            assert driver.publish(lambda: frame) is True
+            assert _wait_for_packets(receiver, 3)
+            status = driver.get_status()
+            assert status["connected"] is True
+            assert status["resyncs"] == 0
+            assert status["frames_sent"] == 3
+        finally:
+            if driver is not None:
+                driver.stop()
+            receiver.stop()
+
+    def test_duplicate_frames_are_deduped_until_heartbeat(self):
+        receiver = FakeWLEDUDP()
+        clock = FakeClock()
+        driver = None
+        try:
+            driver = WLEDDriver(
+                self._config(receiver.port, fps=20), clock=clock
+            )
+            driver.start()
+            frame = [RGBColor(i, 0, 0) for i in range(8)]
+            assert driver.publish(lambda: frame, force=True) is True
+            assert _wait_for_packets(receiver, 1)
+
+            # Inside the heartbeat window duplicates are skipped...
+            clock.advance(0.1)
+            assert driver.publish(lambda: frame) is False
+            assert receiver.packet_count() == 1
+            assert driver.get_status()["deduped"] == 1
+
+            # ...and retransmitted once the heartbeat interval elapses.
+            clock.advance(0.45)
+            assert driver.publish(lambda: frame) is True
+            assert _wait_for_packets(receiver, 2)
+            assert driver.get_status()["connected"] is True
+            assert driver.get_status()["deduped"] == 1
+        finally:
+            if driver is not None:
+                driver.stop()
+            receiver.stop()
+
+    def test_status_separates_local_send_from_reception(self):
+        receiver = FakeWLEDUDP()
+        clock = FakeClock()
+        factory = FlakyFactory()
+        driver = None
+        try:
+            driver = make_flaky_driver(
+                self._config(receiver.port, fps=20), clock, factory
+            )
+            driver.start()
+            frame = [RGBColor(i, 0, 0) for i in range(8)]
+            assert driver.publish(lambda: frame, force=True) is True
+            assert _wait_for_packets(receiver, 1)
+
+            status = driver.get_status()
+            assert status["connected"] is True
+            assert status["udp_sent"] is True
+            assert status["last_send_ok"] is True
+            assert status["send_errors"] == 0
+            assert status["resyncs"] == 0
+            # DDP has no acknowledgment: never report reception as fact.
+            assert status["wled_received"] is None
+            assert status["ack_available"] is False
+
+            # A local UDP send failure is real; it must clear the local-send
+            # flag and connected state until a frame actually succeeds again.
+            factory.fail_next = True
+            clock.advance(0.1)
+            assert driver.publish(lambda: frame, force=True) is False
+            status = driver.get_status()
+            assert status["connected"] is False
+            assert status["udp_sent"] is False
+            assert status["last_send_ok"] is False
+            assert status["send_errors"] == 1
+            assert status["needs_reconnect"] is False  # auto-reconnect is on
+
+            factory.fail_next = False
+            clock.advance(0.2)
+            assert driver.publish(lambda: frame, force=True) is True
+            assert _wait_for_packets(receiver, 2)
+            status = driver.get_status()
+            assert status["connected"] is True
+            assert status["udp_sent"] is True
+            assert status["last_send_ok"] is True
+            assert status["send_errors"] == 1
+            assert status["resyncs"] == 0
+        finally:
+            if driver is not None:
+                driver.stop()
+            receiver.stop()
+
+    def test_resync_only_on_explicit_reconnect(self):
+        receiver = FakeWLEDUDP()
+        clock = FakeClock()
+        driver = None
+        try:
+            driver = WLEDDriver(
+                self._config(receiver.port, fps=20), clock=clock
+            )
+            driver.start()
+            frame = [RGBColor(i, 0, 0) for i in range(8)]
+            assert driver.publish(lambda: frame, force=True) is True
+            assert _wait_for_packets(receiver, 1)
+
+            # Long idle with a static frame must not increment resyncs.
+            clock.advance(5.0)
+            assert driver.publish(lambda: frame) is True
+            assert _wait_for_packets(receiver, 2)
+            assert driver.get_status()["resyncs"] == 0
+
+            driver.reconnect()
+            status = driver.get_status()
+            assert status["resyncs"] == 1
+            assert status["connected"] is False
+            assert status["udp_sent"] is False
+
+            assert driver.publish(lambda: frame) is True
+            assert _wait_for_packets(receiver, 3)
+            status = driver.get_status()
+            assert status["connected"] is True
+            assert status["resyncs"] == 1
         finally:
             if driver is not None:
                 driver.stop()

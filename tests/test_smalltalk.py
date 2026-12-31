@@ -56,6 +56,19 @@ HEALTH_DETERMINISTIC = [
     "Wie geht es dir",
 ]
 
+# Answers to health questions are equally deterministic: they are social
+# replies, not requests for memory, volume changes or web search.
+HEALTH_ANSWERS = [
+    "Mir geht es gut.",
+    "Mir geht es gut",
+    "Mir geht es gut, danke.",
+    "Es geht gut.",
+    "Es geht gut, danke.",
+    "Gut, danke.",
+    "Gut und dir?",
+    "Gut danke und dir.",
+]
+
 NOT_SMALLTALK = [
     "Hallo, wie ist das Wetter?",
     "Hallo, ich brauche ein Wetter",
@@ -91,6 +104,14 @@ def test_health_questions_are_deterministic(text):
     assert reply is not None
     assert "Mir geht es gut" in reply
     assert "Und dir?" in reply
+
+
+@pytest.mark.parametrize("text", HEALTH_ANSWERS)
+def test_health_answers_are_deterministic(text):
+    assert is_smalltalk(text)
+    reply = smalltalk_reply(text)
+    assert reply is not None
+    assert "Gut zu hören" in reply
 
 
 @pytest.mark.parametrize("text", ["Hallo!", "Hi there", "Guten Tag", "Servus!"])

@@ -191,6 +191,30 @@ class TestKeywordStrategy:
         result = select_tools("hmm", _builtin(), {}, strategy=ToolSelectionStrategy.KEYWORD)
         assert result == []
 
+    def test_health_answer_does_not_select_setvolume(self):
+        from jarvis.tools.builtin.system_tools import SetVolumeTool
+
+        builtin = {"setVolume": SetVolumeTool()}
+        # "es" is a German pronoun and must not match the standalone "es"
+        # in the volume tool description; the remaining words are not
+        # volume terms.
+        result = select_tools(
+            "Mir geht es gut", builtin, {}, strategy=ToolSelectionStrategy.KEYWORD
+        )
+        assert "setVolume" not in result
+
+    def test_real_volume_command_still_selects_setvolume(self):
+        from jarvis.tools.builtin.system_tools import SetVolumeTool
+
+        builtin = {"setVolume": SetVolumeTool()}
+        result = select_tools(
+            "Set die Lautstärke auf 50",
+            builtin,
+            {},
+            strategy=ToolSelectionStrategy.KEYWORD,
+        )
+        assert "setVolume" in result
+
     def test_keyword_selection_is_bounded(self):
         from types import SimpleNamespace
 

@@ -152,6 +152,9 @@ except Exception as e:
     webrtcvad = None
     debug_log(f"optional VAD import unavailable ({type(e).__name__}): {e}", "voice")
     print("  ⚠️ Advanced speech detection unavailable; using audio-level detection.", flush=True)
+    print("     🔧 Install the optional VAD dependency (webrtcvad) for endpoint "
+          "detection, or ignore this message and keep the energy fallback.",
+          flush=True)
 
 # Whisper backend imports - try MLX first on Apple Silicon, fall back to faster-whisper
 MLX_WHISPER_AVAILABLE = False
@@ -588,8 +591,11 @@ class VoiceListener(threading.Thread):
         if webrtcvad is not None and bool(getattr(self.cfg, "vad_enabled", True)):
             try:
                 self._vad = webrtcvad.Vad(int(getattr(self.cfg, "vad_aggressiveness", 2)))
-            except Exception:
+            except Exception as exc:
                 self._vad = None
+                debug_log(f"VAD construction failed ({type(exc).__name__}): {exc}", "voice")
+                print("  ⚠️ VAD construction failed; using audio-level detection.",
+                      flush=True)
 
         # Initialise modular components
         self.echo_detector = EchoDetector(
@@ -1224,7 +1230,7 @@ class VoiceListener(threading.Thread):
 
         from jarvis.activity import get_jarvis_state, JarvisState
         from ..reply.engine import run_reply_engine
-        from ..daemon import query_lock
+        from ..daemon import _set_rgb_state, query_lock
 
         manager = get_jarvis_state()
         owner = manager.acquire_state(
@@ -1264,6 +1270,9 @@ class VoiceListener(threading.Thread):
                         status = "cancelled"
                         _finish_perf(status)
                         return
+                    # THINKING spans routing/tools/generation; the global
+                    # TTS callbacks drive SPEAKING and the final IDLE.
+                    _set_rgb_state("THINKING")
                     reply = run_reply_engine(
                         self.db, self.cfg, self.tts, query, self.dialogue_memory,
                         language=language, speech_context=speech_context,
@@ -1271,7 +1280,11 @@ class VoiceListener(threading.Thread):
                         on_speech_finished=_finish_speech,
                         performance=performance,
                     )
+                    if not (self.tts and self.tts.enabled):
+                        _set_rgb_state("IDLE")
             except Exception as exc:
+                if not (self.tts and self.tts.enabled):
+                    _set_rgb_state("IDLE")
                 print(f"\n  ❌ Reply engine error: {exc}", flush=True)
                 debug_log(f'Reply engine exception: {exc}', 'voice')
                 status = "failed"

@@ -456,8 +456,30 @@ _GERMAN_TENS = {
 _GERMAN_OPERATOR_WORDS = {
     "plus": "+", "minus": "-", "mal": "*", "geteilt": "/", "durch": "/",
 }
+# Accept mixed input such as "200 + 48 mal 6": ASCII operators plus German
+# operator words in the same expression.
+_ASCII_OPERATORS = {"+", "-", "*", "/", "%"}
 _GERMAN_MATH_PREFIX_RE = re.compile(
     r"^(?:was ist|wie viel ist|rechne(?: mich)?|berechne(?: mich)?|calculate|calc)\s+",
+    re.IGNORECASE,
+)
+_GERMAN_NUMBER_WORD_PATTERN = (
+    r"(?:null|eins|ein|eine|zwei|drei|vier|fünf|fuenf|sechs|sieben|acht|neun|"
+    r"zehn|elf|zwölf|zwoelf|dreizehn|vierzehn|fünfzehn|fuenfzehn|sechzehn|"
+    r"siebzehn|achtzehn|neunzehn)"
+)
+_GERMAN_TENS_WORD_PATTERN = (
+    r"(?:zwanzig|dreißig|dreissig|vierzig|fünfzig|fuenfzig|sechzig|siebzig|"
+    r"achtzig|neunzig)"
+)
+_COMPOUND_NUMBER_RE = re.compile(
+    rf"\b({_GERMAN_NUMBER_WORD_PATTERN})\s+und\s+"
+    rf"({_GERMAN_TENS_WORD_PATTERN})\b",
+    re.IGNORECASE,
+)
+_DECIMAL_NUMBER_RE = re.compile(
+    rf"\b({_GERMAN_NUMBER_WORD_PATTERN})\s+komma\s+"
+    rf"({_GERMAN_NUMBER_WORD_PATTERN})\b",
     re.IGNORECASE,
 )
 
@@ -489,6 +511,22 @@ def _german_number_to_int(token: str) -> Optional[int]:
     return None
 
 
+def _compound_number(match: re.Match) -> str:
+    lower = _german_number_to_int(match.group(1))
+    upper = _GERMAN_TENS.get(match.group(2).casefold())
+    if lower is None or upper is None:
+        return match.group(0)
+    return str(upper + lower)
+
+
+def _decimal_number(match: re.Match) -> str:
+    left = _german_number_to_int(match.group(1))
+    right = _german_number_to_int(match.group(2))
+    if left is None or right is None:
+        return match.group(0)
+    return f"{left}.{right}"
+
+
 def _extract_german_arithmetic_expression(text: str) -> Optional[str]:
     """Extract a German number-word arithmetic expression, if it is complete."""
     candidate = (text or "").strip()
@@ -501,6 +539,16 @@ def _extract_german_arithmetic_expression(text: str) -> Optional[str]:
         return None
     # "geteilt durch" is a two-token operator; normalize it before splitting.
     candidate = re.sub(r"\bgeteilt\s+durch\b", " / ", candidate, flags=re.IGNORECASE)
+    # German compound numbers ("ein und zwanzig") and decimals
+    # ("fünf Komma fünf") must not be split into unknown tokens.
+    candidate = _COMPOUND_NUMBER_RE.sub(_compound_number, candidate)
+    candidate = _DECIMAL_NUMBER_RE.sub(_decimal_number, candidate)
+    candidate = re.sub(
+        r"(?<=\d)\s+komma\s*(?=\d)",
+        ".",
+        candidate,
+        flags=re.IGNORECASE,
+    )
     tokens = candidate.casefold().split()
     if not tokens:
         return None
@@ -509,6 +557,16 @@ def _extract_german_arithmetic_expression(text: str) -> Optional[str]:
         if token in _GERMAN_OPERATOR_WORDS:
             output.append(_GERMAN_OPERATOR_WORDS[token])
             continue
+        if token in _ASCII_OPERATORS:
+            output.append(token)
+            continue
+        # One-word multipliers: "fünfmal drei" == 5 * 3.
+        if token.endswith("mal") and len(token) > 3:
+            prefix_value = _german_number_to_int(token[:-3])
+            if prefix_value is not None:
+                output.append(str(prefix_value))
+                output.append("*")
+                continue
         # Accept plain digit tokens mixed with word operators, e.g.
         # "800 mal 6" or "was ist 25 plus 37" (Phase 64).
         if re.fullmatch(r"-?\d+(?:\.\d+)?", token):
@@ -554,8 +612,11 @@ def arithmetic_clarification(text: str) -> Optional[str]:
             "zum Beispiel zwei mal drei.")
 
 
-def arithmetic_reply(text: str) -> Optional[str]:
-    """Return a deterministic answer for simple arithmetic expressions."""
+LAST_ARITHMETIC_CACHE_KEY = "last_arithmetic"
+
+
+def arithmetic_details(text: str) -> Optional[tuple[str, float]]:
+    """Return ``(expression, value)`` for a complete arithmetic utterance."""
     expression = (_extract_arithmetic_expression(text)
                   or _extract_german_arithmetic_expression(text))
     if expression is None:
@@ -563,7 +624,156 @@ def arithmetic_reply(text: str) -> Optional[str]:
     value = _evaluate_arithmetic(expression)
     if value is None:
         return None
+    return expression, float(value)
+
+
+def arithmetic_reply(text: str) -> Optional[str]:
+    """Return a deterministic answer for simple arithmetic expressions."""
+    details = arithmetic_details(text)
+    if details is None:
+        return None
+    expression, value = details
     return f"{expression} ist {_format_arithmetic(value)}."
+
+
+def remember_last_arithmetic(dialogue_memory, expression: str,
+                             value: float) -> None:
+    """Store the last calculation in the conversation-scoped hot cache.
+
+    The hot cache is cleared on a new conversation/rewind, so this never
+    leaks into an unrelated session.  A missing/memory failure is
+    non-fatal: the reply still works, only follow-up resolution is lost.
+    """
+    if dialogue_memory is None:
+        return
+    put = getattr(dialogue_memory, "hot_cache_put", None)
+    if not callable(put):
+        return
+    try:
+        put(LAST_ARITHMETIC_CACHE_KEY, {
+            "expression": expression,
+            "value": float(value),
+        })
+    except Exception:
+        pass
+
+
+def get_last_arithmetic(dialogue_memory) -> Optional[dict]:
+    """Return the stored last calculation, or None."""
+    if dialogue_memory is None:
+        return None
+    get = getattr(dialogue_memory, "hot_cache_get", None)
+    if not callable(get):
+        return None
+    try:
+        value = get(LAST_ARITHMETIC_CACHE_KEY)
+    except Exception:
+        return None
+    if not isinstance(value, dict) or "value" not in value:
+        return None
+    return value
+
+
+def strip_continuation_cue(text: str) -> str:
+    """Remove a leading "und jetzt/danach/dann/noch" continuation cue."""
+    return re.sub(
+        r"^\s*(?:und\s+)?(?:jetzt|danach|dann|noch)\b[,\s]*",
+        "",
+        text or "",
+        flags=re.IGNORECASE,
+    ).strip()
+
+
+# A complete binary expression has a left operand, an operator and a right
+# operand.  A leading operator ("minus sechs") is a continuation fragment,
+# not a new expression.
+_COMPLETE_ARITHMETIC_EXPRESSION_RE = re.compile(
+    r"^-?(?:\d+(?:\.\d+)?)\s*"
+    r"(?:[+*/%]\s*-?\d+(?:\.\d+)?)+\s*$"
+)
+
+
+def is_complete_arithmetic_expression(text: str) -> bool:
+    """True when ``text`` is a complete binary arithmetic expression."""
+    expression = (_extract_arithmetic_expression(text)
+                  or _extract_german_arithmetic_expression(text))
+    if expression is None:
+        return False
+    return bool(_COMPLETE_ARITHMETIC_EXPRESSION_RE.fullmatch(expression))
+
+
+def arithmetic_continuation(
+    text: str,
+    last: Optional[dict],
+) -> Optional[tuple[str, float, str]]:
+    """Continue the previous calculation when the user gives a new operand.
+
+    Only explicit continuation cues ("und jetzt", "danach", "dann", "noch")
+    combined with an operator and a number are treated as continuations.  A
+    complete expression (``"2 + 2"``) is not a continuation; callers should
+    handle it as a new calculation.  Returns ``(expression, value, reply)``.
+    """
+    if not last:
+        return None
+    # A complete expression wins: it is a new calculation, not an operand
+    # appended to the previous one.  This also covers a cue-prefixed new
+    # expression such as "und jetzt 2 + 2".  A leading-operator fragment
+    # ("minus sechs") is intentionally not complete.
+    if is_complete_arithmetic_expression(text):
+        return None
+    if is_complete_arithmetic_expression(strip_continuation_cue(text)):
+        return None
+    normalised = _normalise(text or "")
+    if not re.search(r"\b(?:und\s+)?(?:jetzt|danach|dann|noch)\b", normalised):
+        return None
+    match = re.search(
+        r"(?<![\w])(?P<op>plus|minus|mal|geteilt|durch|[+*/-])(?![\w])"
+        r"\s*(?P<num>\d+(?:[.,]\d+)?|"
+        r"null|eins|eine|zwei|drei|vier|fünf|fuenf|sechs|sieben|acht|neun|"
+        r"zehn|elf|zwölf|zwoelf)\b",
+        normalised,
+    )
+    if not match:
+        return None
+    operator = match.group("op")
+    if operator in {"plus", "+"}:
+        operator = "+"
+    elif operator in {"minus", "-"}:
+        operator = "-"
+    elif operator in {"mal", "*"}:
+        operator = "*"
+    elif operator in {"geteilt", "durch", "/"}:
+        operator = "/"
+    else:
+        return None
+    number_text = match.group("num").replace(",", ".")
+    if re.fullmatch(r"\d+(?:\.\d+)?", number_text):
+        number = float(number_text)
+    else:
+        number_value = _german_number_to_int(number_text)
+        if number_value is None:
+            return None
+        number = float(number_value)
+    try:
+        base = float(last.get("value"))
+    except (TypeError, ValueError):
+        return None
+    expression = (
+        f"{_format_arithmetic(base)} {operator} {_format_arithmetic(number)}"
+    )
+    value = _evaluate_arithmetic(expression)
+    if value is None:
+        return None
+    return expression, float(value), f"{expression} ist {_format_arithmetic(value)}."
+
+
+_FREECHOICE_ANSWER_RE = re.compile(
+    r"^\s*(?:such(?:e|e)?|search)\s+(?:dir|euch|uns|mir)\s+"
+    r"(?:eine|etwas|was|irgendwas|einen|einem|einer)?\s*aus\b"
+    r".*\b(?:egal|whatever)\b"
+    r"|^\s*(?:nimm|take)\b.*\b(?:egal|whatever)\b",
+    re.IGNORECASE,
+)
 
 
 def looks_reply_only(text: str) -> bool:
@@ -581,6 +791,10 @@ def looks_reply_only(text: str) -> bool:
     normalised = _normalise(text)
     if not normalised:
         return False
+    # Free-choice/answer constructions ("such dir eine aus, mir egal",
+    # "nimm eins, egal") refer to prior options; they are not lookups.
+    if _FREECHOICE_ANSWER_RE.search(normalised):
+        return True
     # Explicit explanation / description / why / how questions.
     if re.search(
         r"\b(?:erklär\w*|explain\w*|describe\w*|beschreib\w*|"
@@ -851,7 +1065,26 @@ def route_deterministic(text: str, cfg: Any = None) -> Optional[DeterministicRou
                 return DeterministicRoute(tool=tool, args={"action": "set", "percent": percent})
             return DeterministicRoute(tool=tool, args=dict(args))
         if tool == "launchApp":
-            return DeterministicRoute(tool=tool, args={"app": "firefox"})
+            app = "firefox"
+            if match is not None and match.lastindex:
+                candidate = match.group(match.lastindex).strip()
+                if candidate:
+                    app = candidate
+            # Normalise common German/English application aliases.
+            lowered = app.casefold()
+            aliases = {
+                "explorer": "dolphin",
+                "dateimanager": "dolphin",
+                "file manager": "dolphin",
+                "files": "nautilus",
+                "brave": "brave",
+                "brave browser": "brave",
+                "vscodium": "codium",
+                "vs code": "code",
+                "visual studio code": "code",
+            }
+            app = aliases.get(lowered, app)
+            return DeterministicRoute(tool=tool, args={"app": app})
         if tool == "setLight":
             return DeterministicRoute(tool=tool, args=dict(args))
         if tool == "getSystemStats":
@@ -977,6 +1210,27 @@ class DeterministicIntentJudge:
                     directed=False, stop=False, confidence="medium",
                     reasoning="pure TTS echo", raw_response=current,
                 )
+
+            word_count = len(current_norm.split())
+            number_unit = re.search(
+                r"\b(?:null|eins|ein|zwei|drei|vier|fünf|fuenf|sechs|sieben|"
+                r"acht|neun|zehn|elf|one|two|three|four|five|six|seven|eight|"
+                r"nine|ten|minuten|minutes|sekunden|seconds|stunden|hours|"
+                r"grad|degrees|prozent|percent)\b",
+                current_norm,
+            )
+            quantity_context = bool(re.search(
+                r"(?:wie viel|how many|how much|wie viele|welche|which|"
+                r"minuten|minutes|sekunden|seconds|stunden|hours|grad|degrees|"
+                r"prozent|percent)",
+                last,
+            ))
+            if number_unit and (quantity_context or word_count >= 2):
+                return IntentJudgment(
+                    directed=True, stop=False, confidence="medium",
+                    reasoning="hot-window numeric/unit answer",
+                    raw_response=current,
+                )
             # Very short disconnected fragments are not automatically
             # follow-ups; require a question/request cue or a substantive reply.
             cue = re.search(
@@ -986,7 +1240,6 @@ class DeterministicIntentJudge:
                 r"the|a|an|my|your|please|thanks|thank)",
                 current_norm,
             )
-            word_count = len(current_norm.split())
             if word_count >= 3 or cue:
                 return IntentJudgment(
                     directed=True, stop=False, confidence="medium",
