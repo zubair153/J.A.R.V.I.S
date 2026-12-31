@@ -21,6 +21,8 @@ from datetime import datetime
 
 from contextlib import contextmanager
 
+from ..speech.resolver import ResolutionContext, TranscriptResolver
+from ..speech.service import get_speech_entity_index
 from . import whisper_capabilities
 from .echo_detection import EchoDetector
 from .model_download import ModelDownloadError
@@ -123,6 +125,15 @@ class _TranscriptionResult:
     captured_during_tts: bool
     captured_tts_start_time: float
     performance: Optional[Any] = None
+    # ASR confidence/alternatives/word timings and the resolved transcript
+    # hypothesis.  All default so existing positional constructions in tests
+    # and callers keep working.
+    confidence: Optional[float] = None
+    alternatives: tuple[Any, ...] = ()
+    words: tuple[dict, ...] = ()
+    language_confidence: Optional[float] = None
+    language_mixed: bool = False
+    transcript_meta: Optional[Any] = None
 
 # Audio processing imports (optional)
 try:
@@ -442,22 +453,139 @@ def _whisper_cpu_threads(cfg) -> int:
     return max(1, min(4, os.cpu_count() or 4))
 
 
+def _config_bool(cfg, name: str, default: bool = False) -> bool:
+    """Read a boolean config value without treating Mocks as enabled.
+
+    MagicMock-based tests expose a truthy mock for any attribute; using that
+    directly would enable experimental features (word timestamps, VAD) in
+    CPU-only tests and production paths that pass partial config objects.
+    """
+    value = getattr(cfg, name, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    return default
+
+
+def _config_int(cfg, name: str, default: int = 1) -> int:
+    value = getattr(cfg, name, default)
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    return default
+
+
+def _whisper_language_setting(cfg) -> Optional[str]:
+    """Return the configured Whisper language, or None for auto-detection.
+
+    Configuration objects from older code (or tests) may not have the new
+    field; those keep the historical German default so behavior does not
+    change silently.  Non-string mocks are treated as legacy too.
+    """
+    value = getattr(cfg, "whisper_language", None)
+    if not isinstance(value, str):
+        return "de"
+    value = value.strip().lower()
+    if value in {"", "auto", "detect", "automatic"}:
+        return None
+    return value
+
+
+def _filter_transcribe_kwargs(callable_obj, kwargs: dict) -> dict:
+    """Drop decoding options a particular Whisper build does not accept.
+
+    Hotwords/word timestamps are useful but their availability varies by
+    binding/version.  Filtering against the real callable signature avoids
+    turning a supported model into a hard failure because an optional knob
+    is missing.
+    """
+    try:
+        import inspect
+        params = inspect.signature(callable_obj).parameters
+    except (TypeError, ValueError):
+        return dict(kwargs)
+    if any(param.kind is inspect.Parameter.VAR_KEYWORD for param in params.values()):
+        return dict(kwargs)
+    return {key: value for key, value in kwargs.items() if key in params}
+
+
+def _audio_has_energy(audio, threshold: float = 0.01) -> bool:
+    """Cheap RMS check used before an automatic engine fallback."""
+    try:
+        import numpy as np
+        arr = np.asarray(audio)
+        if arr.size == 0:
+            return False
+        if arr.dtype == np.int16:
+            arr = arr.astype(np.float32) / 32768.0
+        elif arr.dtype == np.uint8:
+            arr = (arr.astype(np.float32) - 128.0) / 128.0
+        elif arr.dtype.kind in "iu":
+            bits = 8 * np.dtype(arr.dtype).itemsize
+            arr = arr.astype(np.float32) / float(2 ** (bits - 1) - 1)
+        else:
+            arr = arr.astype(np.float32)
+        if arr.ndim > 1:
+            arr = arr.mean(axis=1)
+        return bool(np.sqrt(np.mean(np.square(arr, dtype=np.float64))) > threshold)
+    except Exception:
+        return False
+
+
 def _whisper_transcribe_kwargs(cfg, cpu_mode: bool) -> dict:
-    """Shared faster-whisper decoding options (German, app VAD/endpoint)."""
-    return {
-        "language": "de",
+    """Shared faster-whisper decoding options.
+
+    Language defaults to auto-detection for current configs; legacy config
+    objects keep German.  Initial prompts/hotwords and word timestamps are
+    included only when enabled, and are filtered to the installed binding's
+    signature at the call site.
+    """
+    kwargs = {
         # The listener already performs endpoint/VAD segmentation. The
         # optional Whisper VAD is off by default to avoid duplicate
         # computation and clipped quiet starts; enable it via config if a
         # particular microphone needs the extra guard.
-        "vad_filter": bool(getattr(cfg, "whisper_vad_filter", False)),
+        "vad_filter": _config_bool(cfg, "whisper_vad_filter", False),
         # beam_size=1 is the fast greedy decoding path; the tiny model is
         # the accuracy/speed tradeoff chosen for this hardware.
-        "beam_size": int(getattr(cfg, "whisper_beam_size", 1) or 1),
+        "beam_size": _config_int(cfg, "whisper_beam_size", 1),
         "no_speech_threshold": getattr(cfg, "whisper_no_speech_threshold", 0.5),
         "condition_on_previous_text": False,
-        "without_timestamps": cpu_mode,
     }
+    language = _whisper_language_setting(cfg)
+    if language:
+        kwargs["language"] = language
+    if _config_bool(cfg, "whisper_word_timestamps", False):
+        # Word timestamps require segment timestamps; do not strip them.
+        kwargs["word_timestamps"] = True
+        kwargs["without_timestamps"] = False
+    else:
+        kwargs["without_timestamps"] = bool(cpu_mode)
+    prompt = str(getattr(cfg, "whisper_initial_prompt", "") or "").strip()
+    if prompt:
+        kwargs["initial_prompt"] = prompt
+    hotwords = str(getattr(cfg, "whisper_hotwords", "") or "").strip()
+    if hotwords:
+        kwargs["hotwords"] = hotwords
+    return kwargs
+
+
+def _mlx_transcribe_kwargs(cfg, repo: str) -> dict:
+    """Decoding options for mlx-whisper, filtered to its real signature."""
+    kwargs = {"path_or_hf_repo": repo}
+    language = _whisper_language_setting(cfg)
+    if language:
+        kwargs["language"] = language
+    prompt = str(getattr(cfg, "whisper_initial_prompt", "") or "").strip()
+    if prompt:
+        kwargs["initial_prompt"] = prompt
+    if _config_bool(cfg, "whisper_word_timestamps", False):
+        kwargs["word_timestamps"] = True
+    return kwargs
 
 
 def _load_faster_whisper_model(model_name: str, *, device: str, compute_type: str,
@@ -748,6 +876,7 @@ class VoiceListener(threading.Thread):
         utterance_start_time: float = 0.0, utterance_end_time: float = 0.0,
         *, language: Optional[str], generation: int,
         captured_during_tts: bool, captured_tts_start_time: float,
+        transcript_meta: Optional[Any] = None,
     ) -> None:
         """
         Process a transcript from speech recognition.
@@ -1101,7 +1230,10 @@ class VoiceListener(threading.Thread):
                         self.state_manager.cancel_hot_window_activation()
                         self._transcript_buffer.mark_segment_processed(text_lower)
                         self._clear_audio_buffers()
-                        self.state_manager.start_collection(accepted_text, language=language)
+                        self.state_manager.start_collection(
+                            accepted_text, language=language,
+                            transcript_meta=transcript_meta,
+                        )
                         self._start_thinking_tune()
                         print(f"\n✨ Working on it: {self.state_manager.get_pending_query()}")
                         return
@@ -1134,7 +1266,10 @@ class VoiceListener(threading.Thread):
             # Clear audio buffers to prevent concatenation issues
             self._clear_audio_buffers()
 
-            self.state_manager.start_collection(accepted_text, language=language)
+            self.state_manager.start_collection(
+                accepted_text, language=language,
+                transcript_meta=transcript_meta,
+            )
 
             # Start thinking tune and show processing message
             self._start_thinking_tune()
@@ -1146,7 +1281,10 @@ class VoiceListener(threading.Thread):
 
         # Priority 5: Collection mode handling
         if self.state_manager.is_collecting():
-            self.state_manager.add_to_collection(accepted_text, language=language)
+            self.state_manager.add_to_collection(
+                accepted_text, language=language,
+                transcript_meta=transcript_meta,
+            )
             return
 
         # Priority 6: Non-wake input (ignore)
@@ -1170,7 +1308,8 @@ class VoiceListener(threading.Thread):
             debug_log(f"input ignored (no wake word{intent_info}): {text_lower}", "voice")
 
     def _dispatch_query(self, query: str, *, language: Optional[str],
-                       generation: int, performance: Optional[Any] = None) -> None:
+                       generation: int, performance: Optional[Any] = None,
+                       transcript_meta: Optional[Any] = None) -> None:
         """
         Dispatch a complete query to the reply engine.
 
@@ -1279,6 +1418,7 @@ class VoiceListener(threading.Thread):
                         spoken_output=bool(self.tts and self.tts.enabled),
                         on_speech_finished=_finish_speech,
                         performance=performance,
+                        transcript_meta=transcript_meta,
                     )
                     if not (self.tts and self.tts.enabled):
                         _set_rgb_state("IDLE")
@@ -1536,6 +1676,7 @@ class VoiceListener(threading.Thread):
                 self._dispatch_query(
                     query.text, language=query.language, generation=generation,
                     performance=performance,
+                    transcript_meta=getattr(query, "transcript_meta", None),
                 )
 
         # Also check hot window expiry - this ensures the timeout is enforced
@@ -1627,6 +1768,9 @@ class VoiceListener(threading.Thread):
             decode_started = time.monotonic()
             record = start_performance_request()
             record.start_phase("stt")
+            # Reset before each decode so a test double or older implementation
+            # cannot leak confidence/alternatives from a previous utterance.
+            self._last_transcription_meta = {}
             try:
                 text, language, low_confidence_events = self._transcribe_audio(job.audio)
             except Exception as exc:
@@ -1651,6 +1795,7 @@ class VoiceListener(threading.Thread):
                 record.persist = False
                 finish_performance_request(record, "cancelled")
                 result_performance = None
+            meta = dict(getattr(self, "_last_transcription_meta", {}) or {})
             result = _TranscriptionResult(
                 text=text, language=language, low_confidence_events=low_confidence_events,
                 start_time=job.start_time, end_time=job.end_time, energy=job.energy,
@@ -1658,6 +1803,11 @@ class VoiceListener(threading.Thread):
                 captured_during_tts=job.captured_during_tts,
                 captured_tts_start_time=job.captured_tts_start_time,
                 performance=result_performance,
+                confidence=meta.get("confidence"),
+                alternatives=tuple(meta.get("alternatives") or ()),
+                words=tuple(meta.get("words") or ()),
+                language_confidence=meta.get("language_confidence"),
+                language_mixed=bool(meta.get("language_mixed", False)),
             )
             while self._transcription_is_current(job.capture_generation):
                 try:
@@ -1724,6 +1874,44 @@ class VoiceListener(threading.Thread):
         else:
             debug_log("finished queued Whisper transcription work", "voice")
 
+    def _resolve_transcript_text(
+        self,
+        text: str,
+        language: Optional[str],
+        confidence: Optional[float],
+        alternatives: tuple[Any, ...],
+        words: tuple[dict, ...],
+    ):
+        """Resolve one transcript using the dynamic entity index.
+
+        Returns a :class:`TranscriptResult`, or None when the index/model is
+        unavailable so the caller can retain the raw transcript instead of
+        blocking the voice pipeline.
+        """
+        try:
+            index = get_speech_entity_index(self.cfg, tools=None)
+        except Exception as exc:
+            debug_log(f"speech entity index unavailable: {exc}", "voice")
+            return None
+        try:
+            recent = self._transcript_buffer.get_last_seconds(self._buffer_duration)
+            recent_texts = tuple(
+                segment.text for segment in recent
+                if getattr(segment, "text", "")
+            )
+            context = ResolutionContext(recent_texts=recent_texts)
+            return TranscriptResolver(index).resolve(
+                text,
+                language=language,
+                confidence=confidence,
+                alternatives=alternatives,
+                words=words,
+                context=context,
+            )
+        except Exception as exc:
+            debug_log(f"transcript resolution failed: {exc}", "voice")
+            return None
+
     def _handle_transcription_result(self, result: _TranscriptionResult) -> None:
         def _finish_result(status: str) -> None:
             if result.performance is not None and not result.performance.is_finished:
@@ -1747,9 +1935,37 @@ class VoiceListener(threading.Thread):
             self.state_manager.check_hot_window_expiry(self.cfg.voice_debug)
             return
 
+        raw_text = text
+        # Resolve the ASR hypothesis against the dynamic entity index before
+        # it reaches routing/tools.  The resolver never invents replacements
+        # for unknown words and asks for clarification only when an action is
+        # genuinely ambiguous.
+        meta = getattr(result, "transcript_meta", None)
+        if meta is None:
+            meta = self._resolve_transcript_text(
+                raw_text,
+                result.language,
+                getattr(result, "confidence", None),
+                tuple(getattr(result, "alternatives", ()) or ()),
+                tuple(getattr(result, "words", ()) or ()),
+            )
+        if meta is not None and meta.text and meta.text != raw_text:
+            text = meta.text
+            corrections = tuple(getattr(meta, "corrections", ()) or ())
+        else:
+            corrections = ()
         separator = "" if self._first_utterance else f"\n{'─' * 50}"
         self._first_utterance = False
-        print(f"{separator}\n📝 Heard: \"{text}\"", flush=True)
+        print(f"{separator}\n📝 Heard: \"{raw_text}\"", flush=True)
+        if corrections and text != raw_text:
+            print(f"🎤 Resolved: \"{text}\"", flush=True)
+        if meta is not None and meta.uncertain:
+            debug_log(
+                f"transcript uncertainty: confidence={meta.confidence} "
+                f"ambiguous={meta.ambiguous} action_like={meta.action_like} "
+                f"needs_clarification={meta.needs_clarification}",
+                "voice",
+            )
 
         if self._is_repetitive_hallucination(text):
             debug_log(f"rejected repetitive hallucination: '{text[:80]}...'", "voice")
@@ -1771,6 +1987,7 @@ class VoiceListener(threading.Thread):
             language=result.language, generation=result.capture_generation,
             captured_during_tts=result.captured_during_tts,
             captured_tts_start_time=result.captured_tts_start_time,
+            transcript_meta=meta,
         )
 
     def _audio_frames(self, buf):
@@ -2862,16 +3079,64 @@ class VoiceListener(threading.Thread):
             return False
 
     def _transcribe_audio(self, audio) -> tuple[str, Optional[str], tuple[LowConfidenceEvent, ...]]:
-        """Run the configured STT engine and return text, language and events."""
-        # Vosk (including auto) is exclusive. Whisper only runs when the
-        # engine was explicitly selected as "whisper".
+        """Run the configured STT engine and return text, language and events.
+
+        The companion attribute :attr:`_last_transcription_meta` carries
+        confidence/alternatives/word timings so the worker can build a
+        :class:`_TranscriptionResult` without changing this tuple-shaped
+        method's long-standing contract.
+        """
+        self._last_transcription_meta = {}
+
+        def _finish(text, language, events, **extra):
+            meta = {
+                "confidence": None,
+                "alternatives": (),
+                "words": (),
+                "language_confidence": None,
+                "language_mixed": False,
+                "uncertain": False,
+                "needs_clarification": False,
+            }
+            meta.update(extra)
+            self._last_transcription_meta = meta
+            return text, language, tuple(events)
+
+        def _fallback_if_possible(reason: str):
+            """In auto mode, retry an unusable Vosk result with Whisper.
+
+            Vosk models are language-specific and small; an empty/errored
+            German model is not evidence that the user was silent.  The
+            energy check prevents spending time on digital silence, and the
+            depth guard prevents recursion when Whisper also fails.
+            """
+            if (self._stt_engine != "auto"
+                    or not getattr(self.cfg, "stt_auto_fallback", True)
+                    or getattr(self, "_fallback_depth", 0) != 0
+                    or not _audio_has_energy(audio)):
+                return None
+            print(f"  🔁 Vosk produced no usable transcript ({reason}); retrying with Whisper (auto fallback).", flush=True)
+            debug_log(f"Vosk fallback triggered: {reason}", "voice")
+            self._fallback_depth = 1
+            try:
+                return self._transcribe_audio(audio)
+            finally:
+                self._fallback_depth = 0
+
+        # Vosk (including auto) is exclusive unless an explicit fallback is
+        # enabled. Whisper only runs when the engine was selected as
+        # "whisper" or as the auto fallback.
         use_whisper = self._stt_engine == "whisper"
+        vosk_language = str(getattr(self.cfg, "vosk_language", "de"))
 
         if self._stt_engine in ("vosk", "auto"):
             if self._vosk is None:
+                result = _fallback_if_possible("Vosk is not configured")
+                if result is not None:
+                    return result
                 print("  ⚠️ Vosk is not configured; Whisper is not used "
                       "(select whisper explicitly)", flush=True)
-                return "", None, ()
+                return _finish("", None, (), uncertain=True)
             import time as _time
             vosk_failed = False
             # Skip Vosk if circuit breaker is active
@@ -2891,33 +3156,47 @@ class VoiceListener(threading.Thread):
                         if text:
                             print(f"  🎤 STT: Home Assistant Vosk -> {text!r}", flush=True)
                             debug_log("STT: Home Assistant Vosk", "voice")
-                            return text, str(getattr(self.cfg, "vosk_language", "de")), ()
-                        # Empty transcript is a legitimate "no speech" result
+                            return _finish(text, vosk_language, (), uncertain=False)
+                        # An empty transcript can mean silence or a language
+                        #/model mismatch. In auto mode, retry with Whisper
+                        # before treating it as "no speech".
                         debug_log("Vosk returned empty transcript (no speech)", "voice")
-                        return "", str(getattr(self.cfg, "vosk_language", "de")), ()
+                        result = _fallback_if_possible("empty Vosk transcript")
+                        if result is not None:
+                            return result
+                        return _finish("", vosk_language, (), uncertain=True)
                 except Exception as exc:
                     debug_log(f"Vosk transcription error: {type(exc).__name__}", "voice")
                     print(f"  ⚠️ Vosk transcription failed: {type(exc).__name__}", flush=True)
                     vosk_failed = True
 
             if vosk_failed:
+                result = _fallback_if_possible("Vosk request failed")
+                if result is not None:
+                    return result
                 print("  ⚠️ Vosk unavailable; Whisper is not used "
                       "(select whisper explicitly)", flush=True)
-                return "", None, ()
+                return _finish("", None, (), uncertain=True)
 
         if not use_whisper:
-            return "", None, ()
+            return _finish("", None, (), uncertain=True)
 
         detected = None
         low_confidence_events = []
+        confidence_value: Optional[float] = None
+        words_value: tuple[dict, ...] = ()
         try:
             if self._whisper_backend == "mlx":
-                # MLX Whisper transcription
+                # MLX Whisper transcription. Language/prompt/word-timestamp
+                # options follow config; unsupported keys are filtered by the
+                # installed binding's signature.
                 with self.transcribe_lock:
                     result = mlx_whisper.transcribe(
                         audio,
-                        path_or_hf_repo=self._mlx_model_repo,
-                        language="de",
+                        **_filter_transcribe_kwargs(
+                            mlx_whisper.transcribe,
+                            _mlx_transcribe_kwargs(self.cfg, self._mlx_model_repo),
+                        ),
                     )
 
                 # Capture Whisper's auto-detected language (ISO-639-1) so
@@ -2932,6 +3211,8 @@ class VoiceListener(threading.Thread):
 
                 if segments:
                     filtered_texts = []
+                    confidences = []
+                    word_entries = []
                     for seg in segments:
                         avg_logprob = seg.get("avg_logprob", 0)
                         no_speech_prob = seg.get("no_speech_prob", 0)
@@ -2959,8 +3240,17 @@ class VoiceListener(threading.Thread):
                             continue
 
                         filtered_texts.append(seg.get("text", ""))
+                        confidences.append(confidence)
+                        for word in seg.get("words", []) or []:
+                            word_entries.append({
+                                "word": word.get("word", ""),
+                                "probability": word.get("probability"),
+                            })
 
                     text = " ".join(filtered_texts).strip()
+                    if confidences:
+                        confidence_value = sum(confidences) / len(confidences)
+                    words_value = tuple(word_entries)
                 else:
                     # Fallback to full text if no segments
                     text = result.get("text", "").strip()
@@ -2972,11 +3262,34 @@ class VoiceListener(threading.Thread):
                 detected = getattr(_info, "language", None)
                 filtered_segments, low_confidence_events = self._filter_noisy_segments(segments_list)
                 text = " ".join(seg.text for seg in filtered_segments).strip()
+                confidences = []
+                word_entries = []
+                for seg in filtered_segments:
+                    avg_logprob = getattr(seg, "avg_logprob", None)
+                    if avg_logprob is not None:
+                        confidences.append(min(1.0, max(0.0, float(avg_logprob) + 1.0)))
+                    for word in getattr(seg, "words", None) or []:
+                        word_entries.append({
+                            "word": getattr(word, "word", ""),
+                            "probability": getattr(word, "probability", None),
+                        })
+                if confidences:
+                    confidence_value = sum(confidences) / len(confidences)
+                words_value = tuple(word_entries)
         except _WhisperModelMemoryError:
-            return "", None, ()
+            return _finish("", None, (), uncertain=True)
         except Exception as e:
             debug_log(f"transcription error: {e}", "voice")
             if sys.platform == 'win32':
                 print(f"  ❌ Whisper error: {e}", flush=True)
-            return "", None, ()
-        return text, detected if isinstance(detected, str) and detected else None, tuple(low_confidence_events)
+            return _finish("", None, (), uncertain=True)
+        return _finish(
+            text,
+            detected if isinstance(detected, str) and detected else None,
+            tuple(low_confidence_events),
+            confidence=confidence_value,
+            words=words_value,
+            uncertain=bool(
+                confidence_value is not None and confidence_value < 0.5
+            ),
+        )

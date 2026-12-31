@@ -2,7 +2,7 @@
 
 import time
 import threading
-from typing import Optional
+from typing import Any, Optional
 from enum import Enum
 from datetime import datetime
 from dataclasses import dataclass
@@ -19,10 +19,11 @@ class ListeningState(Enum):
 
 @dataclass(frozen=True)
 class CollectedQuery:
-    """Accepted request text and the language of its latest accepted segment."""
+    """Accepted request text, language, and resolved transcript metadata."""
 
     text: str
     language: Optional[str]
+    transcript_meta: Optional[Any] = None
 
 
 class StateManager:
@@ -80,17 +81,27 @@ class StateManager:
         """Check if hot window is currently active."""
         return self.get_state() == ListeningState.HOT_WINDOW
 
-    def start_collection(self, initial_text: str = "", *, language: Optional[str]) -> None:
+    def start_collection(
+        self,
+        initial_text: str = "",
+        *,
+        language: Optional[str],
+        transcript_meta: Optional[Any] = None,
+    ) -> None:
         """
         Start query collection mode.
 
         Args:
             initial_text: Optional initial text to seed the collection
             language: Detected language of this accepted segment, or None
+            transcript_meta: Resolved transcript hypothesis for the initial
+                text, forwarded to the reply engine when collection ends.
         """
         with self._state_lock:
             self._state = ListeningState.COLLECTING
-            self._pending_query = CollectedQuery(initial_text.strip(), language)
+            self._pending_query = CollectedQuery(
+                initial_text.strip(), language, transcript_meta=transcript_meta,
+            )
             self._last_voice_time = time.time()
             self._collect_start_time = self._last_voice_time
 
@@ -108,20 +119,33 @@ class StateManager:
         except Exception as e:
             debug_log(f"failed to set face state to LISTENING: {e}", "state")
 
-    def add_to_collection(self, text: str, *, language: Optional[str]) -> None:
+    def add_to_collection(
+        self,
+        text: str,
+        *,
+        language: Optional[str],
+        transcript_meta: Optional[Any] = None,
+    ) -> None:
         """
         Add text to current collection.
 
         Args:
             text: Text to append to pending query
             language: Detected language of this accepted segment, or None
+            transcript_meta: Resolved transcript hypothesis for this segment.
+                The initial segment's metadata is preserved for the query.
         """
         if not self.is_collecting():
             return
 
         with self._state_lock:
+            meta = transcript_meta
+            if meta is None:
+                meta = self._pending_query.transcript_meta
             self._pending_query = CollectedQuery(
-                (self._pending_query.text + " " + text).strip(), language,
+                (self._pending_query.text + " " + text).strip(),
+                language,
+                transcript_meta=meta,
             )
             self._last_voice_time = time.time()
 

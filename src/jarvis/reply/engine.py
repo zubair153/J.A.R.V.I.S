@@ -25,9 +25,23 @@ from ..system_prompt import (
     GERMAN_SPEECH_REPLY_GUIDANCE, SILENT_REPLY_GUIDANCE,
 )
 from ..tools.registry import run_tool_with_retries, generate_tools_description, generate_tools_json_schema, BUILTIN_TOOLS, available_builtin_tools
+
+
+# Tool execution indirection. The default delegates to the registry so
+# registry-level patches apply; replacing this module-level name (e.g. in
+# tests) is honoured as well.
+_ORIGINAL_TOOL_RUNNER = run_tool_with_retries
+
+
+def _resolve_tool_runner():
+    if run_tool_with_retries is not _ORIGINAL_TOOL_RUNNER:
+        return run_tool_with_retries
+    from ..tools import registry as _registry
+    return _registry.run_tool_with_retries
 from ..skills import SkillSession, SKILL_TOOLS, without_skill_messages
 from ..tools.builtin.stop import STOP_SIGNAL
 from ..debug import debug_log
+from ..crash_log import log_event
 from ..llm import (
     CHAT_CONTEXT_TOKENS,
     ContextOverflowError,
@@ -495,6 +509,47 @@ def _indent_text(text: str, prefix: str = "  ") -> str:
 
 def _is_german_language(language: Optional[str]) -> bool:
     return bool(language) and str(language).lower().startswith("de")
+
+
+_LANGUAGE_NAMES = {
+    "de": "German", "en": "English", "fr": "French", "es": "Spanish",
+    "it": "Italian", "nl": "Dutch", "pt": "Portuguese", "tr": "Turkish",
+}
+
+
+def _with_response_language(messages: list, language: Optional[str]) -> list:
+    """Ensure the model knows the response language.
+
+    The base system prompt is language-agnostic; this adds a small,
+    non-tool system instruction so explicit switches ("auf Englisch",
+    "in German") reach the model without changing the rest of the prompt.
+    """
+    if not language:
+        return messages
+    code = str(language).split("-")[0].lower()[:2]
+    name = _LANGUAGE_NAMES.get(code)
+    if name is None:
+        return messages
+    if code == "de":
+        instruction = (
+            "Respond in German (de). Use natural German, preserve technical "
+            "terms/product names, and follow any explicit language correction."
+        )
+    else:
+        instruction = (
+            f"Respond in {name} ({code}). Use natural {name.lower()}, preserve "
+            "technical terms/product names, and follow any explicit language "
+            "correction."
+        )
+    for message in messages:
+        if isinstance(message, dict) and message.get("role") == "system":
+            content = str(message.get("content") or "")
+            if f"Respond in {name} ({code})" in content:
+                return messages
+            message["content"] = content + "\n\n" + instruction
+            return messages
+    messages.insert(0, {"role": "system", "content": instruction})
+    return messages
 
 
 def _localized_action_reply(reply: Optional[str], language: Optional[str]) -> str:
@@ -1761,6 +1816,8 @@ def _safe_recent_messages(dialogue_memory, cfg):
         return [], False
 
 
+
+
 _BROWSER_LAUNCH_RE = re.compile(
     r"\b(?:öffne|open|starte|start|lauf|führe)\b.*"
     r"(?:firefox|brave|chrome|chromium|edge|browser)\b",
@@ -1790,6 +1847,29 @@ _SITE_URLS = {
     "steam": "https://store.steampowered.com",
     "spotify": "https://open.spotify.com",
 }
+
+
+def _speech_context_recent_messages(speech_context) -> list[dict]:
+    """Turn ambient speech segments into recent-message context for NLU.
+
+    The reply engine normally reads dialogue memory, but a voice turn can be
+    a short follow-up ("Price?") whose referent only exists in the rolling
+    speech buffer.  Those segments are references, not new user instructions;
+    exposing them as prior conversation lets the policy resolve the follow-up
+    without forcing tools for standalone knowledge questions.
+    """
+    messages: list[dict] = []
+    for item in getattr(speech_context, "segments", ()) or ():
+        if isinstance(item, dict):
+            text = item.get("text") or ""
+        elif isinstance(item, (tuple, list)):
+            text = item[0] if item else ""
+        else:
+            text = getattr(item, "text", "")
+        text = str(text or "").strip()
+        if text:
+            messages.append({"role": "user", "content": text})
+    return messages
 
 
 def _browser_followup_route(text: str, dialogue_memory, language: str):
@@ -1838,7 +1918,8 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                     speech_context: Optional["SpeechContext"] = None,
                     *, cancel_event=None, spoken_output: bool = False,
                     performance: Optional[Any] = None,
-                    on_token=None) -> Optional[str]:
+                    on_token=None,
+                    transcript_meta: Optional[Any] = None) -> Optional[str]:
     import uuid as _uuid
     turn_id = _uuid.uuid4().hex[:12]
     # Never write the spoken text (personal data) to debug logs.  Keep a
@@ -1848,6 +1929,28 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
         f"turn {turn_id} started: query_length={len(text)} query=redacted",
         "planning",
     )
+    # Gate on a real boolean: bare Mock configs in tests expose a truthy
+    # Mock for any attribute, which would otherwise run the skill path
+    # unexpectedly.
+    skills_enabled = getattr(cfg, "skills_enabled", False)
+    if isinstance(skills_enabled, bool) and skills_enabled:
+        try:
+            from ..skill_system import execute_task_from_text
+            debug_log(
+                f"skills_enabled={skills_enabled} "
+                f"query_length={len(text)} query=redacted",
+                "skills",
+            )
+            _skill_reply = execute_task_from_text(
+                text, db=db, cfg=cfg, language=language,
+            )
+        except Exception as _skill_exc:
+            debug_log(f"skill execution failed: {_skill_exc}", "skills")
+            _skill_reply = None
+        if _skill_reply:
+            debug_log(f"handled by skill: {text[:80]!r}", "skills")
+            return _skill_reply
+
     """
     Generate a reply and return its final text.
 
@@ -1920,7 +2023,7 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                 f"safety: executing confirmed {confirmation.pending.tool_name}",
                 "safety",
             )
-            result = run_tool_with_retries(
+            result = _resolve_tool_runner()(
                 db=db,
                 cfg=cfg,
                 tool_name=confirmation.pending.tool_name,
@@ -1979,7 +2082,16 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
     def _log_llm_response(llm_resp, started: float, model: str, tool_count: int,
                           fallback: bool = False) -> None:
         elapsed = time.monotonic() - started
+        try:
+            import psutil
+            rss_mb = round(psutil.Process().memory_info().rss / (1024 * 1024), 1)
+        except Exception:
+            rss_mb = None
         content = extract_text_from_response(llm_resp) or ""
+        log_event(
+            f"llm_response model={model} rss_mb={rss_mb} "
+            f"elapsed={elapsed:.2f}s chars={len(content)}"
+        )
         message = llm_resp.get("message", {}) if isinstance(llm_resp, dict) else {}
         tool_calls = message.get("tool_calls") or [] if isinstance(message, dict) else []
         finish = (message.get("finish_reason") if isinstance(message, dict) else None) \
@@ -2011,7 +2123,8 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
         debug_log(
             f"LLM response: model={model} chars={len(content)} "
             f"tool_calls={len(tool_calls)} finish={finish!r} tokens={tokens} "
-            f"elapsed={elapsed:.2f}s tools={tool_count} fallback={fallback}{_extra}",
+            f"elapsed={elapsed:.2f}s tools={tool_count} fallback={fallback} "
+            f"rss_mb={rss_mb}{_extra}",
             "llm",
         )
 
@@ -2019,17 +2132,19 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
     # time, weather, app launch, volume, HA lights, identity) never reach
     # the planner, the tool router or the chat model. This is what keeps
     # simple requests off LM Studio and avoids the 20s intent/planner path.
+    _policy_intent = None
+    _policy_allow_memory = True
     try:
         from ..listening.intent_router import (
             arithmetic_clarification,
             arithmetic_continuation,
             arithmetic_details,
             arithmetic_reply,
-            get_last_arithmetic,
             is_complete_arithmetic_expression,
-            remember_last_arithmetic,
             strip_continuation_cue,
             clarification_reply,
+            get_last_arithmetic,
+            remember_last_arithmetic,
             is_incomplete_input,
             looks_knowledge_chat,
             looks_reply_only,
@@ -2039,15 +2154,127 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
         if transcript_is_unreliable(text):
             _log_routing("transcript unreliable", "clarification")
             return clarification_reply(text)
+
+        # Context-aware intent policy.  Arithmetic keeps precedence: the
+        # policy must not turn a calculation or its follow-up into a tool
+        # action.  For non-arithmetic turns it decides whether the existing
+        # deterministic route is safe, or whether the LLM/planner should own
+        # a complex/multi-step/follow-up request.
+        _policy_intent = None
+        _policy_allow_memory = True
+        try:
+            from ..listening.intent_router import (
+                arithmetic_clarification as _arith_clarification,
+                arithmetic_continuation as _arith_continuation,
+                arithmetic_details as _arith_details,
+                get_last_arithmetic as _get_last_arithmetic,
+                is_complete_arithmetic_expression as _is_complete_arith,
+                strip_continuation_cue as _strip_arith_cue,
+            )
+            from .intent_policy import IntentKind, classify_turn
+            from ..speech.service import get_speech_entity_index
+
+            _math_text = redacted
+            _stripped_math = _strip_arith_cue(redacted)
+            if _stripped_math and _stripped_math != redacted:
+                _math_text = _stripped_math
+            _last_arith = _get_last_arithmetic(dialogue_memory)
+            _is_math = (
+                _arith_details(_math_text) is not None
+                or _arith_clarification(_math_text) is not None
+                or _is_complete_arith(_math_text)
+                or (_last_arith is not None
+                    and _arith_continuation(_math_text, _last_arith) is not None)
+            )
+            _effective_text = (
+                transcript_meta.text
+                if transcript_meta is not None and transcript_meta.text
+                else redacted
+            )
+            if _is_math:
+                # Arithmetic/continuation is handled below by the existing
+                # deterministic code; skip the NLU policy for it.
+                _policy_intent = None
+            else:
+                _recent_for_policy, _policy_readable = _safe_recent_messages(
+                    dialogue_memory, cfg
+                )
+                if speech_context is not None:
+                    _speech_messages = _speech_context_recent_messages(speech_context)
+                    if _speech_messages:
+                        # Prior speech is the only referent for short
+                        # follow-ups such as "Price?"; keep the most recent
+                        # turns bounded and do not let the current query
+                        # duplicate itself.
+                        _combined = _speech_messages + list(_recent_for_policy)
+                        if _combined and str(_combined[-1].get("content", "")) == _effective_text:
+                            _combined = _combined[:-1]
+                        _recent_for_policy = _combined[-20:]
+                try:
+                    _entity_index = get_speech_entity_index(
+                        cfg, tools=BUILTIN_TOOLS
+                    )
+                except Exception as _index_exc:
+                    debug_log(
+                        f"speech entity index unavailable: {_index_exc}",
+                        "planning",
+                    )
+                    _entity_index = None
+                _policy_intent = classify_turn(
+                    _effective_text,
+                    cfg=cfg,
+                    index=_entity_index,
+                    meta=transcript_meta,
+                    recent_messages=_recent_for_policy,
+                    stt_language=language,
+                    current_response_language=None,
+                )
+                if _policy_intent.response_language in {"de", "en"}:
+                    language = _policy_intent.response_language
+                _policy_allow_memory = _policy_intent.allow_memory
+                if _policy_intent.kind == IntentKind.AMBIGUOUS:
+                    _reply = (_policy_intent.clarification
+                              or clarification_reply(_effective_text))
+                    _remember_turn(redacted, _reply)
+                    return _reply
+                if _policy_intent.text and _policy_intent.text != redacted:
+                    # Use the resolver-corrected text for routing/tools while
+                    # the original remains available in the transcript meta.
+                    redacted = _policy_intent.text
+        except Exception as _policy_exc:
+            debug_log(f"intent policy unavailable: {_policy_exc}", "planning")
+            _policy_intent = None
+            _policy_allow_memory = True
+
         with performance.section("routing"):
             _browser_route = _browser_followup_route(
                 redacted, dialogue_memory, language
             )
-            _route = _browser_route or route_deterministic(redacted, cfg)
+            if (_policy_intent is not None
+                    and getattr(_policy_intent.kind, "value", "") == "complex"):
+                # Complex/multi-step requests own the LLM/planner path; do
+                # not let a single deterministic sub-route drop the rest.
+                _route = None
+            elif (_policy_intent is not None
+                    and getattr(_policy_intent.kind, "value", "")
+                    in {"action", "smart_home", "follow_up"}
+                    and not getattr(_policy_intent, "use_deterministic_route", False)):
+                # The policy rejected a vague/unsafe deterministic route
+                # (for example "Restart den Dienst" must not become a bare
+                # launchApp).  Let LLM/tool selection own the turn instead
+                # of re-introducing the rejected route.
+                _route = None
+            else:
+                _route = _browser_route or route_deterministic(redacted, cfg)
             if _route is None:
                 # Store complete calculations so an explicit follow-up
                 # ("und jetzt minus sechs") can continue the last expression
                 # instead of being treated as a new, incomplete request.
+                # A cue-prefixed complete expression ("und jetzt 2 + 2")
+                # is a new calculation, not an operand appended to the old
+                # one.  Strip the cue for that case; a bare operand
+                # ("und jetzt minus sechs") has no complete expression and
+                # falls through to the continuation below.
                 _candidate = redacted
                 _stripped = strip_continuation_cue(redacted)
                 if (_stripped and _stripped != redacted
@@ -2090,11 +2317,9 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
             _remember_turn(redacted, _route.reply)
             return _route.reply
         if _route.tool:
-            # Import under a private name so the module-level
-            # run_tool_with_retries remains the free variable used by the
-            # nested tool runner below (a local binding would shadow it and
-            # raise NameError on non-deterministic turns).
-            from ..tools.registry import run_tool_with_retries as _run_tool_with_retries
+            # Resolve at call time so both engine-level and registry-level
+            # patches are honoured.
+            _run_tool_with_retries = _resolve_tool_runner()
             debug_log(f"deterministic tool: {_route.tool} {redacted!r}", "planning")
             _tool_started = time.monotonic()
             _result = performance.measure(
@@ -2153,6 +2378,16 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                 _plan_precomputed = True
                 kind = "knowledge" if looks_knowledge_chat(redacted) else "reply-only"
                 debug_log(f"routing: intent={kind} route=none memory=false planner=false tools=false llm=later", "routing")
+
+    # The policy is authoritative for non-arithmetic turns: deterministic
+    # actions/smart-home/follow-ups/complex tasks may use tools and memory,
+    # while small talk/knowledge/reply-only turns must not.
+    if _policy_intent is not None:
+        _kind_value = getattr(_policy_intent.kind, "value", "")
+        if _kind_value in {"action", "smart_home", "follow_up", "complex"}:
+            _reply_only_no_tools = False
+        elif not _policy_intent.allow_tools:
+            _reply_only_no_tools = True
 
     transcript_context = speech_context.render() if speech_context else ""
     context_signature = sha256(transcript_context.encode()).hexdigest() if transcript_context else ""
@@ -2625,6 +2860,9 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
     #   no diary search, no graph search, no digest LLM).
     plan_demands_memory = bool(action_plan) and plan_requires_memory(action_plan)
     needs_memory = not _declared_records and ((not action_plan) or plan_demands_memory)
+    if _policy_intent is not None and not _policy_allow_memory:
+        needs_memory = False
+        debug_log("memory enrichment skipped by intent policy", "memory")
     # Greetings, math and simple explanation questions never need long-term
     # memory. Skip enrichment deterministically unless the planner explicitly
     # asked for it — this stops irrelevant memories (e.g. "vegetarian diet"
@@ -3309,7 +3547,7 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
         kwargs["safety_session"] = safety
         _tool_started = time.monotonic()
         result = performance.measure(
-            "tool_execution", run_tool_with_retries, **kwargs
+            "tool_execution", _resolve_tool_runner(), **kwargs
         )
         _log_tool_execution(kwargs.get("tool_name"), result, time.monotonic() - _tool_started)
         if kwargs.get('tool_name') == 'timer' and result.success and result.result_metadata:
@@ -3979,6 +4217,9 @@ def _run_reply_engine_impl(db: "Database", cfg, tts: Optional[Any],
                 _prompt_started = time.monotonic()
                 _request_messages = _model_messages(
                     messages, text_protocol=use_text_tools, mcp_tools=mcp_tools,
+                )
+                _request_messages = _with_response_language(
+                    _request_messages, language
                 )
                 _prompt_chars = sum(len(str(m.get('content', ''))) for m in _request_messages)
                 prompt_build_ms = (time.monotonic() - _prompt_started) * 1000.0
@@ -4914,7 +5155,8 @@ def run_reply_engine(db: "Database", cfg, tts: Optional[Any],
                     on_speech_started: Optional[Callable[[], None]] = None,
                     on_speech_finished: Optional[Callable[[str], None]] = None,
                     performance: Optional[Any] = None,
-                    on_token=None) -> Optional[str]:
+                    on_token=None,
+                    transcript_meta: Optional[Any] = None) -> Optional[str]:
     """Generate a reply, print it and speak it through the central pipeline.
 
     Generation lives in ``_run_reply_engine_impl``. Every return path from
@@ -4951,6 +5193,7 @@ def run_reply_engine(db: "Database", cfg, tts: Optional[Any],
             spoken_output=spoken_output,
             performance=performance,
             on_token=on_token,
+            transcript_meta=transcript_meta,
         )
     except LLMServerError as exc:
         # A transport/HTTP/protocol failure is an outage, not an empty or

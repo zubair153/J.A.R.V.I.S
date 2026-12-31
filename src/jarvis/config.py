@@ -357,6 +357,15 @@ class Settings:
     wled_auto_reconnect: bool = True
     wled_power_enabled: bool = True
 
+    # Multilingual STT / uncertainty controls.  ``whisper_language="auto"``
+    # lets Whisper detect the language instead of forcing German.
+    whisper_language: str = "auto"
+    whisper_word_timestamps: bool = False
+    whisper_initial_prompt: str = ""
+    whisper_hotwords: str = ""
+    stt_auto_fallback: bool = True
+    stt_entity_hints: tuple[str, ...] = ()
+
 
 
 def is_voice_debug_enabled() -> bool:
@@ -692,6 +701,10 @@ def get_default_config() -> Dict[str, Any]:
         "whisper_min_confidence": 0.3,  # Filter low-confidence segments (hallucinations)
         "whisper_no_speech_threshold": 0.5,  # Hard cutoff: reject segments where no_speech_prob >= this
         "whisper_min_audio_duration": 0.15,
+        "whisper_language": "auto",  # "auto" detects de/en/mixed; else ISO-639-1
+        "whisper_word_timestamps": False,  # enables word probabilities for the resolver
+        "whisper_initial_prompt": "",  # domain/context hint for the decoder
+        "whisper_hotwords": "",  # comma/space separated vocabulary hints
 
         # Speech-to-Text Engine
         "stt_engine": "vosk",  # "vosk", "whisper", or "auto"
@@ -703,6 +716,8 @@ def get_default_config() -> Dict[str, Any]:
         "vosk_model": "vosk-model-small-de-0.15",
         "vosk_timeout_sec": 10.0,
         "vosk_fallback_to_whisper": False,
+        "stt_auto_fallback": True,  # auto mode: retry an empty Vosk result with Whisper
+        "stt_entity_hints": [],  # extra spoken terms kept out of the static list
 
         # Voice Activity Detection (VAD)
         "vad_enabled": True,
@@ -1305,6 +1320,15 @@ def load_settings() -> Settings:
         vosk_model=vosk_model,
         vosk_timeout_sec=vosk_timeout_sec,
         vosk_fallback_to_whisper=vosk_fallback_to_whisper,
+        whisper_language=str(merged.get("whisper_language", "auto")).lower() or "auto",
+        whisper_word_timestamps=bool(merged.get("whisper_word_timestamps", False)),
+        whisper_initial_prompt=str(merged.get("whisper_initial_prompt", "")),
+        whisper_hotwords=str(merged.get("whisper_hotwords", "")),
+        stt_auto_fallback=bool(merged.get("stt_auto_fallback", True)),
+        stt_entity_hints=tuple(
+            str(item) for item in (merged.get("stt_entity_hints") or [])
+            if isinstance(item, str)
+        ),
 
         # Voice Activity Detection (VAD)
         vad_enabled=vad_enabled,

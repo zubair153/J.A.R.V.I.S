@@ -30,9 +30,16 @@ _APPS = {
     "firefox-esr": "firefox-esr",
     "chromium": "chromium",
     "google-chrome": "google-chrome",
+    "brave": "brave-browser",
+    "brave-browser": "brave-browser",
     "code": "code",
+    "codium": "codium",
+    "vscodium": "codium",
     "terminal": "x-terminal-emulator",
     "nautilus": "nautilus",
+    "dolphin": "dolphin",
+    "explorer": "dolphin",
+    "dateimanager": "dolphin",
     "calc": "gnome-calculator",
     "vlc": "vlc",
 }
@@ -284,7 +291,13 @@ class SystemStatsTool(Tool):
 
 
 class LaunchAppTool(Tool):
-    """Launch a small allow-list of local applications."""
+    """Launch an installed local application by name.
+
+    Resolution uses the same dynamic entity index as voice recognition:
+    XDG desktop entries, Flatpak apps, skills and installed executables.
+    Ambiguous names are reported instead of guessed, and arbitrary command
+    strings are never executed.
+    """
 
     @property
     def name(self) -> str:
@@ -293,9 +306,10 @@ class LaunchAppTool(Tool):
     @property
     def description(self) -> str:
         return (
-            "Launch a local application by name (for example Firefox, a terminal "
-            "or the file manager). Only known applications are accepted; "
-            "arbitrary commands are not executed."
+            "Launch an installed local application by name (for example "
+            "Firefox, a terminal, VS Code, Discord or the file manager). "
+            "Uses the installed application catalog; arbitrary commands are "
+            "not executed. Ask for a specific app if several match."
         )
 
     @property
@@ -305,45 +319,115 @@ class LaunchAppTool(Tool):
             "properties": {
                 "app": {
                     "type": "string",
-                    "description": "Application name, e.g. 'firefox', 'terminal' or 'nautilus'.",
+                    "description": "Application name, e.g. 'firefox', 'terminal', 'kilo code' or 'discord'.",
                 }
             },
             "required": ["app"],
         }
 
     def run(self, args: Optional[Dict[str, Any]], context: ToolContext) -> ToolExecutionResult:
-        requested = str((args or {}).get("app") or "").strip().lower()
-        executable = _APPS.get(requested)
-        if executable is None:
-            lang = _language(context)
-            message = (f"I cannot launch '{requested}'; only known applications are allowed."
-                       if lang == "en" else
-                       f"Ich kann „{requested}“ nicht starten; nur bekannte Anwendungen sind erlaubt.")
-            return ToolExecutionResult(success=False, reply_text=None, error_message=message)
-        path = shutil.which(executable)
-        if not path:
-            lang = _language(context)
-            message = (f"{executable} is not installed on this computer."
-                       if lang == "en" else
-                       f"{executable} ist auf diesem Rechner nicht installiert.")
-            return ToolExecutionResult(success=False, reply_text=None, error_message=message)
+        requested = str((args or {}).get("app") or "").strip()
+        if not requested:
+            return ToolExecutionResult(
+                False, None, error_message="No application name provided."
+            )
+
+        lang = _language(context)
+
+        def fail(message: str) -> ToolExecutionResult:
+            return ToolExecutionResult(False, None, error_message=message)
+
+        def ok(name: str) -> ToolExecutionResult:
+            return ToolExecutionResult(
+                True,
+                f"Started {name}." if lang == "en" else f"{name} gestartet.",
+            )
+
+        entity = None
+        candidates: list = []
+        try:
+            # Reuse the process-cached dynamic index (desktop/Flatpak/skills/
+            # tools).  It is refreshed when the tool set changes.
+            from ...speech.entities import app_launch_argv
+            from ...speech.service import get_speech_entity_index
+
+            index = get_speech_entity_index(getattr(context, "cfg", None), tools=None)
+            candidates = [
+                match for match in index.find(requested, limit=8)
+                if match.entity.installed
+                and bool({"app", "process", "tool"} & set(match.entity.kinds))
+            ]
+            if len(candidates) == 1:
+                entity = candidates[0].entity
+            elif len(candidates) > 1:
+                best = candidates[0]
+                # A clear score gap means the ASR/name was specific enough;
+                # otherwise ask rather than launching the wrong app.
+                if best.score - candidates[1].score >= 0.12:
+                    entity = best.entity
+        except Exception as exc:
+            debug_log(f"dynamic app index unavailable: {exc}", "tools")
+
+        if entity is None and len(candidates) > 1:
+            names = ", ".join(match.entity.name for match in candidates[:3])
+            return fail(
+                f"Multiple applications match '{requested}' ({names}); "
+                "please be specific."
+                if lang == "en" else
+                f"Mehrere Anwendungen passen zu „{requested}“ ({names}); "
+                "bitte präzisiere."
+            )
+
+        if entity is None:
+            # Static allow-list fallback for common names that may not have a
+            # desktop entry in minimal containers.  Still no shell strings.
+            executable = _APPS.get(requested.lower())
+            if not executable:
+                return fail(
+                    f"{requested} is not installed on this computer."
+                    if lang == "en" else
+                    f"{requested} ist auf diesem Rechner nicht installiert."
+                )
+            executable_path = shutil.which(executable)
+            if not executable_path:
+                return fail(
+                    f"{executable} is not installed on this computer."
+                    if lang == "en" else
+                    f"{executable} ist auf diesem Rechner nicht installiert."
+                )
+            try:
+                subprocess.Popen(
+                    [executable_path],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                return ok(requested)
+            except Exception as exc:
+                debug_log(f"launchApp fallback failed: {exc}", "tools")
+                return fail(str(exc))
+
+        argv = app_launch_argv(entity)
+        if argv is None:
+            return fail(
+                f"Application '{entity.name}' has no launchable command."
+                if lang == "en" else
+                f"„{entity.name}“ hat keine startbare Befehlskette."
+            )
         try:
             subprocess.Popen(
-                [path],
+                argv,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
             )
-            lang = _language(context)
-            if lang == "en":
-                return ToolExecutionResult(success=True, reply_text=f"Launched {requested}.")
-            return ToolExecutionResult(success=True, reply_text=f"{requested} gestartet.")
+            return ok(entity.name)
         except Exception as exc:
             debug_log(f"launchApp failed: {exc}", "tools")
-            lang = _language(context)
-            message = (f"Could not start {requested}: {exc}" if lang == "en"
-                       else f"{requested} konnte nicht gestartet werden: {exc}")
-            return ToolExecutionResult(success=False, reply_text=None, error_message=message)
+            return fail(
+                f"Could not start {entity.name}: {exc}" if lang == "en"
+                else f"{entity.name} konnte nicht gestartet werden: {exc}"
+            )
 
 
 class OpenBrowserUrlTool(Tool):

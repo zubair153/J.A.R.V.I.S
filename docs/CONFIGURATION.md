@@ -124,6 +124,30 @@ Whisper sometimes produces confident but false transcriptions during silence or 
 
 Both thresholds are exposed in the Settings window under *Whisper*.
 
+### Multilingual transcripts and uncertainty
+
+Whisper can auto-detect German, English and mixed code-switching instead of
+forcing one language. Set `"whisper_language": "auto"` (the default) or an
+ISO-639-1 code such as `"de"` / `"en"` to pin it. `"whisper_initial_prompt"`
+and `"whisper_hotwords"` supply domain vocabulary (product/app names, WLED,
+OpenRGB, technical terms); `"whisper_word_timestamps": true` exposes word
+probabilities used by transcript resolution. These options are passed only
+when the installed Whisper binding supports them.
+
+Vosk remains language-specific. In `"stt_engine": "auto"` mode, an empty or
+failed Vosk result is retried with Whisper when the captured audio has
+energy (`"stt_auto_fallback": true`); digital silence is not retried. The
+dynamic entity index comes from installed desktop/Flatpak entries, skills,
+tools, smart-home devices/services and technical seeds, so app and device
+names are resolved from the current system rather than a static command
+list. Unknown words are preserved.
+
+Uncertain actionable transcripts produce a targeted clarification instead of
+an action; knowledge/explanations are not blocked merely because ASR confidence
+is moderate. Resolver diagnostics are bounded and omit the raw transcript by
+default (only a length/hash/confidence summary and entity corrections are
+logged). Real microphone/model latency still needs hardware verification.
+
 </details>
 
 <details>
